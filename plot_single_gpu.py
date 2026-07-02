@@ -158,12 +158,26 @@ for df, color, name in architectures:
             zorder=3,
             markevery=1,
         )
+        if "time_QOI" in df.columns and df["time_QOI"].notna().any():
+            ax2.plot(
+                df["k"],
+                df["time_QOI"],
+                color=color,
+                ls="-.",
+                marker="D",
+                markersize=6,
+                lw=2.0,
+                alpha=0.9,
+                zorder=2,
+                markevery=1,
+            )
 
 ax2.set_xlabel(r"Selected Sensors ($k$)")
 ax2.set_ylabel("Time per Iteration (s)")
 
 legend_schur = legend_elements + [
-    Line2D([0], [0], color=c_theory, ls="--", lw=1.5, label=r"O($k^2$)")
+    Line2D([0], [0], color=c_theory, ls="--", lw=1.5, label=r"O($k^2$)"),
+    Line2D([0], [0], color="black", ls="-.", lw=2.0, marker="D", label="Schur + QOI"),
 ]
 ax2.legend(handles=legend_schur, loc="upper left", frameon=True, shadow=True)
 ax2.set_xlim(0, global_max_k)

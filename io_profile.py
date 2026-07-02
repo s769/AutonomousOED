@@ -15,6 +15,11 @@ from tqdm import tqdm
 from cuda_device import resolve_torch_device
 from h5_batch_io import build_si_read_plan, load_ii_block, load_si_column_blocks
 from pipelined_loader import PipelinedLoader
+from qoi_ops import (
+    allocate_qoi_candidate_buffers,
+    fill_h_submatrix_pinned,
+    score_goal_from_schur_buffers,
+)
 
 
 @dataclass
@@ -50,7 +55,18 @@ class TimelineTracer:
             json.dump(payload, f, indent=2)
 
 
-def _setup_pipeline(h5_path, Nt, k, max_evals, r_sq, precision, device=None):
+def _setup_pipeline(
+    h5_path,
+    Nt,
+    k,
+    max_evals,
+    r_sq,
+    precision,
+    device=None,
+    objective="doptimal",
+    h5_store_a_inv=None,
+    h5_store_b=None,
+):
     if device is None:
         device = resolve_torch_device()
     if device.type != "cuda":
@@ -124,6 +140,26 @@ def _setup_pipeline(h5_path, Nt, k, max_evals, r_sq, precision, device=None):
     candidate_sequence = np.random.choice(valid_pool, size=max_evals, replace=False)
     bytes_per_candidate = (k * Nt * Nt + Nt * Nt) * h5_element_size
 
+    b_np = None
+    a_inv = None
+    identity_nq = None
+    qoi_bufs = None
+    if objective == "qoi":
+        if not h5_store_a_inv or not h5_store_b:
+            raise ValueError("QOI profiling requires --h5_store_A_inv and --h5_store_B")
+        with h5py.File(h5_store_a_inv, mode="r", rdcc_nbytes=0) as h5_a:
+            dset_a = "A_inv" if "A_inv" in h5_a else list(h5_a.keys())[0]
+            a_inv_np = h5_a[dset_a][:]
+        with h5py.File(h5_store_b, mode="r", rdcc_nbytes=0) as h5_b:
+            dset_b = "B" if "B" in h5_b else list(h5_b.keys())[0]
+            b_np = h5_b[dset_b][:]
+        nq_dim = a_inv_np.shape[0]
+        a_inv = torch.from_numpy(a_inv_np).to(device=device, dtype=compute_dtype)
+        identity_nq = torch.eye(nq_dim, device=device, dtype=compute_dtype)
+        qoi_bufs = allocate_qoi_candidate_buffers(
+            (k + 1) * Nt, nq_dim, compute_dtype, device, num_buffers=2
+        )
+
     return {
         "device": device,
         "h5_file": h5_file,
@@ -146,10 +182,16 @@ def _setup_pipeline(h5_path, Nt, k, max_evals, r_sq, precision, device=None):
         "Nt": Nt,
         "bytes_per_candidate": bytes_per_candidate,
         "r_sq": r_sq,
+        "objective": objective,
+        "mock_S_indices": mock_S_indices,
+        "b_np": b_np,
+        "a_inv": a_inv,
+        "identity_nq": identity_nq,
+        "qoi_bufs": qoi_bufs,
     }
 
 
-def _dispatch_gpu(ctx, curr_b):
+def _dispatch_gpu(ctx, curr_b, candidate_idx=None):
     needs_cast = ctx["needs_cast"]
     r_sq = ctx["r_sq"]
 
@@ -187,6 +229,30 @@ def _dispatch_gpu(ctx, curr_b):
             out=(ctx["K_ii_gpu_math"][curr_b], ctx["dummy_info"][curr_b]),
         )
 
+        if ctx["objective"] == "qoi" and candidate_idx is not None:
+            fill_h_submatrix_pinned(
+                ctx["b_np"],
+                ctx["Nt"],
+                ctx["mock_S_indices"].tolist(),
+                candidate_idx,
+                ctx["qoi_bufs"]["pinned_H"][curr_b].numpy(),
+            )
+            _ = score_goal_from_schur_buffers(
+                curr_b,
+                ctx["qoi_bufs"],
+                ctx["L_S"],
+                ctx["K_Si_gpu_math"][curr_b],
+                ctx["K_ii_gpu_math"][curr_b],
+                ctx["b_np"],
+                ctx["mock_S_indices"].tolist(),
+                candidate_idx,
+                ctx["a_inv"],
+                ctx["identity_nq"],
+                r_sq,
+                len(ctx["mock_S_indices"]),
+                ctx["Nt"],
+            )
+
         ctx["gpu_done_events"][curr_b].record(ctx["streams"][curr_b])
 
 
@@ -219,6 +285,9 @@ def run_timeline(
     start_candidate,
     num_plot_candidates,
     timeline_record_from=0,
+    objective="doptimal",
+    h5_store_a_inv=None,
+    h5_store_b=None,
 ):
     if timeline_record_from < 0 or timeline_record_from >= max_evals:
         raise ValueError(
@@ -226,7 +295,17 @@ def run_timeline(
             f"got {timeline_record_from}"
         )
 
-    ctx = _setup_pipeline(h5_path, Nt, k, max_evals, r_sq, precision)
+    ctx = _setup_pipeline(
+        h5_path,
+        Nt,
+        k,
+        max_evals,
+        r_sq,
+        precision,
+        objective=objective,
+        h5_store_a_inv=h5_store_a_inv,
+        h5_store_b=h5_store_b,
+    )
 
     tracer = TimelineTracer()
     record_state = {"enabled": timeline_record_from == 0, "tracer": tracer}
@@ -329,7 +408,8 @@ def run_timeline(
         )
         with torch.cuda.stream(ctx["streams"][curr_b]):
             gpu_start_events[curr_b].record(ctx["streams"][curr_b])
-            _dispatch_gpu(ctx, curr_b)
+            cand_idx = int(ctx["candidate_sequence"][c])
+            _dispatch_gpu(ctx, curr_b, candidate_idx=cand_idx)
             gpu_end_events[curr_b].record(ctx["streams"][curr_b])
 
     loader.wait()
@@ -351,6 +431,7 @@ def run_timeline(
         max_evals=max_evals,
         k=k,
         Nt=Nt,
+        objective=objective,
     )
     _print_io_summary(
         total_bytes_read,
@@ -363,10 +444,30 @@ def run_timeline(
     )
 
 
-def run_profiler(h5_path, Nt, k, max_evals, r_sq, precision, trace_file):
+def run_profiler(
+    h5_path,
+    Nt,
+    k,
+    max_evals,
+    r_sq,
+    precision,
+    trace_file,
+    objective="doptimal",
+    h5_store_a_inv=None,
+    h5_store_b=None,
+):
     # Single-GPU profiling script: avoid multi-device probe overhead.
     ctx = _setup_pipeline(
-        h5_path, Nt, k, max_evals, r_sq, precision, device=torch.device("cuda:0")
+        h5_path,
+        Nt,
+        k,
+        max_evals,
+        r_sq,
+        precision,
+        device=torch.device("cuda:0"),
+        objective=objective,
+        h5_store_a_inv=h5_store_a_inv,
+        h5_store_b=h5_store_b,
     )
     total_bytes_read = 0
 
@@ -424,6 +525,7 @@ def run_profiler(h5_path, Nt, k, max_evals, r_sq, precision, trace_file):
 
                 with record_function("GPU_Stream_Dispatch"):
                     with torch.cuda.stream(ctx["streams"][curr_b]):
+                        cand_idx = int(ctx["candidate_sequence"][c])
                         with record_function("H2D_Transfer"):
                             ctx["K_Si_gpu_raw"][curr_b].copy_(
                                 ctx["pinned_Si"][curr_b], non_blocking=True
@@ -465,6 +567,30 @@ def run_profiler(h5_path, Nt, k, max_evals, r_sq, precision, trace_file):
                                     ctx["dummy_info"][curr_b],
                                 ),
                             )
+
+                            if ctx["objective"] == "qoi":
+                                fill_h_submatrix_pinned(
+                                    ctx["b_np"],
+                                    ctx["Nt"],
+                                    ctx["mock_S_indices"].tolist(),
+                                    cand_idx,
+                                    ctx["qoi_bufs"]["pinned_H"][curr_b].numpy(),
+                                )
+                                _ = score_goal_from_schur_buffers(
+                                    curr_b,
+                                    ctx["qoi_bufs"],
+                                    ctx["L_S"],
+                                    ctx["K_Si_gpu_math"][curr_b],
+                                    ctx["K_ii_gpu_math"][curr_b],
+                                    ctx["b_np"],
+                                    ctx["mock_S_indices"].tolist(),
+                                    cand_idx,
+                                    ctx["a_inv"],
+                                    ctx["identity_nq"],
+                                    ctx["r_sq"],
+                                    len(ctx["mock_S_indices"]),
+                                    ctx["Nt"],
+                                )
 
                         ctx["gpu_done_events"][curr_b].record(ctx["streams"][curr_b])
 
@@ -517,6 +643,15 @@ if __name__ == "__main__":
         default=None,
         help="Deprecated alias for --start_candidate",
     )
+    parser.add_argument(
+        "--objective",
+        type=str,
+        choices=["doptimal", "qoi"],
+        default="doptimal",
+        help="Profile D-optimal or goal-oriented QOI candidate evaluation.",
+    )
+    parser.add_argument("--h5_store_A_inv", type=str, default=None)
+    parser.add_argument("--h5_store_B", type=str, default=None)
 
     args = parser.parse_args()
     start_candidate = args.start_candidate
@@ -538,6 +673,9 @@ if __name__ == "__main__":
             start_candidate,
             args.num_plot_candidates,
             args.timeline_record_from,
+            objective=args.objective,
+            h5_store_a_inv=args.h5_store_A_inv,
+            h5_store_b=args.h5_store_B,
         )
     else:
         run_profiler(
@@ -548,4 +686,7 @@ if __name__ == "__main__":
             args.r_sq,
             args.precision,
             trace_file,
+            objective=args.objective,
+            h5_store_a_inv=args.h5_store_A_inv,
+            h5_store_b=args.h5_store_B,
         )

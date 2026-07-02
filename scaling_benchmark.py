@@ -9,8 +9,14 @@ import h5py
 import math
 from tqdm import tqdm
 
+from cuda_device import resolve_local_rank, resolve_torch_device
 from h5_batch_io import build_si_read_plan, load_ii_block, load_si_column_blocks
 from pipelined_loader import PipelinedLoader
+from qoi_ops import (
+    allocate_qoi_candidate_buffers,
+    fill_h_submatrix_pinned,
+    score_goal_from_schur_buffers,
+)
 
 
 def cleanup():
@@ -19,7 +25,21 @@ def cleanup():
         torch.cuda.empty_cache()
 
 
-def run_benchmark(filename, h5_path, total_candidates, Nt, k, runs, max_evals, r_sq, seed_s, seed_candidates):
+def run_benchmark(
+    filename,
+    h5_path,
+    total_candidates,
+    Nt,
+    k,
+    runs,
+    max_evals,
+    r_sq,
+    seed_s,
+    seed_candidates,
+    objective="doptimal",
+    h5_store_a_inv=None,
+    h5_store_b=None,
+):
     comm = MPI.COMM_WORLD
     rank = comm.Get_rank()
     size = comm.Get_size()
@@ -29,7 +49,8 @@ def run_benchmark(filename, h5_path, total_candidates, Nt, k, runs, max_evals, r
             print("CUDA is not available!")
         comm.Abort()
 
-    device = torch.device(f"cuda:{rank % torch.cuda.device_count()}")
+    local_rank = resolve_local_rank(rank)
+    device = resolve_torch_device(local_rank=local_rank, mpi_rank=rank)
     torch.cuda.set_device(device)
     dtype = torch.float32
 
@@ -69,6 +90,31 @@ def run_benchmark(filename, h5_path, total_candidates, Nt, k, runs, max_evals, r
         if rank == 0:
             print(f"Error opening HDF5: {e}")
         comm.Abort()
+
+    b_np = None
+    a_inv = None
+    identity_nq = None
+    nq_dim = 0
+    qoi_bufs = None
+    if objective == "qoi":
+        if not h5_store_a_inv or not h5_store_b:
+            if rank == 0:
+                print("Error: QOI scaling requires --h5_store_A_inv and --h5_store_B")
+            comm.Abort()
+        if rank == 0:
+            print("Pre-loading B and A_inv on each rank...")
+        with h5py.File(h5_store_a_inv, mode="r", rdcc_nbytes=0) as h5_a:
+            dset_a = "A_inv" if "A_inv" in h5_a else list(h5_a.keys())[0]
+            a_inv_np = h5_a[dset_a][:]
+        with h5py.File(h5_store_b, mode="r", rdcc_nbytes=0) as h5_b:
+            dset_b = "B" if "B" in h5_b else list(h5_b.keys())[0]
+            b_np = h5_b[dset_b][:]
+        nq_dim = a_inv_np.shape[0]
+        a_inv = torch.from_numpy(a_inv_np).to(device=device, dtype=dtype)
+        identity_nq = torch.eye(nq_dim, device=device, dtype=dtype)
+        qoi_bufs = allocate_qoi_candidate_buffers(
+            (k + 1) * Nt, nq_dim, dtype, device, num_buffers=2
+        )
 
     # Setup zero-copy memory pipeline & streams
     current_size = k * Nt
@@ -241,9 +287,35 @@ def run_benchmark(filename, h5_path, total_candidates, Nt, k, runs, max_evals, r
                     out=(K_ii_gpu_math[curr_b], dummy_info[curr_b]),
                 )
 
-                current_score = 2.0 * torch.sum(
-                    torch.log(torch.diag(K_ii_gpu_math[curr_b]))
-                )
+                if objective == "doptimal":
+                    current_score = 2.0 * torch.sum(
+                        torch.log(torch.diag(K_ii_gpu_math[curr_b]))
+                    )
+                else:
+                    cand_idx = int(local_random_sequence[c])
+                    fill_h_submatrix_pinned(
+                        b_np,
+                        Nt,
+                        mock_S_indices.tolist(),
+                        cand_idx,
+                        qoi_bufs["pinned_H"][curr_b].numpy(),
+                    )
+                    current_score = score_goal_from_schur_buffers(
+                        curr_b,
+                        qoi_bufs,
+                        L_S,
+                        K_Si_gpu_math[curr_b],
+                        K_ii_gpu_math[curr_b],
+                        b_np,
+                        mock_S_indices.tolist(),
+                        cand_idx,
+                        a_inv,
+                        identity_nq,
+                        r_sq,
+                        k,
+                        Nt,
+                    )
+
                 local_best_score_gpu[curr_b] = torch.max(
                     local_best_score_gpu[curr_b], current_score
                 )
@@ -300,14 +372,16 @@ def run_benchmark(filename, h5_path, total_candidates, Nt, k, runs, max_evals, r
     h5_file.close()
 
     if rank == 0:
+        obj_label = "QOI" if objective == "qoi" else "D-optimal"
+        print(f"Objective: {obj_label}")
         file_exists = os.path.isfile(filename)
         with open(filename, "a") as f:
             if not file_exists:
                 f.write(
-                    "ranks,actual_evals,io_time,compute_time,wall_time,imbalance_time,comm_time\n"
+                    "ranks,actual_evals,objective,io_time,compute_time,wall_time,imbalance_time,comm_time\n"
                 )
             f.write(
-                f"{size},{actual_evals},{global_best_io:.6f},{global_best_comp:.6f},{global_best_wall:.6f},{global_best_imbalance:.6f},{global_best_comm:.6f}\n"
+                f"{size},{actual_evals},{objective},{global_best_io:.6f},{global_best_comp:.6f},{global_best_wall:.6f},{global_best_imbalance:.6f},{global_best_comm:.6f}\n"
             )
 
         print(
@@ -333,6 +407,15 @@ if __name__ == "__main__":
         default=256,
         help="Cap the number of evals per rank to prevent excessive runtimes.",
     )
+    parser.add_argument(
+        "--objective",
+        type=str,
+        choices=["doptimal", "qoi"],
+        default="doptimal",
+        help="Benchmark D-optimal or goal-oriented QOI candidate evaluation.",
+    )
+    parser.add_argument("--h5_store_A_inv", type=str, default=None)
+    parser.add_argument("--h5_store_B", type=str, default=None)
     args = parser.parse_args()
 
     run_benchmark(
@@ -346,4 +429,7 @@ if __name__ == "__main__":
         args.r_sq,
         args.seed_s,
         args.seed_candidates,
+        objective=args.objective,
+        h5_store_a_inv=args.h5_store_A_inv,
+        h5_store_b=args.h5_store_B,
     )

@@ -223,18 +223,174 @@ class RankCheckpointMerger:
 def get_truncated_config(filepath, budget):
     data = np.loadtxt(filepath)[:].astype(float)
     indices = data[:, 0].astype(int)
+    row = -1 if len(indices) < budget else budget - 1
     if len(indices) < budget:
         print(f"Warning: File {filepath} only has {len(indices)} sensors. Budget is {budget}.")
-        if data.shape[1] >= 3:
-            return indices.tolist(), data[-1, 1], data[-1, 2]
-        return indices.tolist(), data[-1, 1], None
-    if data.shape[1] >= 3:
-        return indices[:budget].tolist(), data[budget - 1, 1], data[budget - 1, 2]
-    return indices[:budget].tolist(), data[budget - 1, 1], None
+    config = indices[:budget].tolist() if len(indices) >= budget else indices.tolist()
+    return config, data[row, 1], data[row, 2] if data.shape[1] >= 3 else None
 
 
-def plot_qoi_histogram(checkpoint_file, reg_file, goal_file, budget, args):
-    print(f"Generating '{args.plot_mode}' QOI histogram plots...")
+def _parse_reg_optimal_file(filepath, budget):
+    config, col1, col2 = get_truncated_config(filepath, budget)
+    return config, col1, col2
+
+
+def _parse_goal_optimal_file(filepath, budget):
+    config, col1, col2 = get_truncated_config(filepath, budget)
+    if col2 is None:
+        return config, None, col1
+    return config, col1, col2
+
+
+def _load_qoi_auxiliary(h5_store_a_inv, h5_store_b):
+    with h5py.File(h5_store_a_inv, mode="r", rdcc_nbytes=0) as h5_a:
+        dset_a = "A_inv" if "A_inv" in h5_a else list(h5_a.keys())[0]
+        a_inv_np = h5_a[dset_a][:]
+    with h5py.File(h5_store_b, mode="r", rdcc_nbytes=0) as h5_b:
+        dset_b = "B" if "B" in h5_b else list(h5_b.keys())[0]
+        b_np = h5_b[dset_b][:]
+    return a_inv_np, b_np
+
+
+def resolve_optimal_metrics(
+    reg_file, goal_file, budget, device, compute_dtype, r_sq, args
+):
+    """
+    Resolve native and cross optimal objective values at the given budget.
+
+    Greedy checkpoints (2 columns) supply native objectives only; cross values are
+    computed when HDF5 stores are available. Cross-evaluated files (3 columns) are
+    used directly when present.
+    """
+    reg_config, reg_opt_reg_obj, reg_opt_goal_obj = _parse_reg_optimal_file(reg_file, budget)
+    goal_config, goal_opt_reg_obj, goal_opt_goal_obj = _parse_goal_optimal_file(
+        goal_file, budget
+    )
+
+    need_cross = reg_opt_goal_obj is None or goal_opt_reg_obj is None
+    if need_cross and all([args.h5_store_K, args.h5_store_A_inv, args.h5_store_B]):
+        print("Computing cross optimal objective values for plotting...")
+        with h5py.File(args.h5_store_K, mode="r", rdcc_nbytes=0) as h5_k_file:
+            dset_k = "K_matrix" if "K_matrix" in h5_k_file else list(h5_k_file.keys())[0]
+            h5_k = h5_k_file[dset_k]
+            nt = h5_k.chunks[0]
+            a_inv_np, b_np = _load_qoi_auxiliary(args.h5_store_A_inv, args.h5_store_B)
+
+            if reg_opt_goal_obj is None:
+                _, reg_opt_goal_obj, _ = evaluate_config(
+                    reg_config,
+                    h5_k,
+                    b_np,
+                    a_inv_np,
+                    nt,
+                    r_sq,
+                    device,
+                    compute_dtype,
+                    build_k_submatrix_from_h5,
+                )
+            if goal_opt_reg_obj is None:
+                goal_opt_reg_obj, _, _ = evaluate_config(
+                    goal_config,
+                    h5_k,
+                    b_np,
+                    a_inv_np,
+                    nt,
+                    r_sq,
+                    device,
+                    compute_dtype,
+                    build_k_submatrix_from_h5,
+                )
+
+    return {
+        "reg_opt_reg_obj": reg_opt_reg_obj,
+        "reg_opt_goal_obj": reg_opt_goal_obj,
+        "goal_opt_reg_obj": goal_opt_reg_obj,
+        "goal_opt_goal_obj": goal_opt_goal_obj,
+    }
+
+
+def _add_sigma_brackets(ax, valid_samples, optimal_value, y_max):
+    """Add mean/tail sigma bracket annotations for an optimal reference line."""
+    if optimal_value is None or len(valid_samples) < 2:
+        return
+
+    sample_mean = np.mean(valid_samples)
+    sample_stdev = np.std(valid_samples, ddof=1)
+    if sample_stdev <= 0:
+        return
+
+    y_top = y_max * 1.25
+    line_y_mean = 0.45 * y_top
+    n_sigma = (optimal_value - sample_mean) / sample_stdev
+    sign = "+" if n_sigma >= 0 else ""
+    ax.plot(
+        [sample_mean, optimal_value],
+        [line_y_mean, line_y_mean],
+        color="black",
+        linestyle=":",
+        linewidth=1.5,
+        zorder=5,
+    )
+    x_mid_mean = 0.5 * (sample_mean + optimal_value)
+    ax.text(
+        x_mid_mean,
+        line_y_mean,
+        f"{sign}{n_sigma:.2f}$\\sigma$",
+        ha="center",
+        va="bottom",
+        fontsize=10,
+        color="black",
+        fontweight="bold",
+    )
+    ax.annotate(
+        "to distribution mean",
+        xy=(x_mid_mean, line_y_mean),
+        xytext=(0, -3),
+        textcoords="offset points",
+        ha="center",
+        va="top",
+        fontsize=8,
+        color="black",
+    )
+
+    sample_max = np.max(valid_samples)
+    if sample_max != optimal_value:
+        line_y_max = 0.60 * y_top
+        n_sigma_max = (optimal_value - sample_max) / sample_stdev
+        sign_max = "+" if n_sigma_max >= 0 else ""
+        ax.plot(
+            [sample_max, optimal_value],
+            [line_y_max, line_y_max],
+            color="black",
+            linestyle=":",
+            linewidth=1.5,
+            zorder=5,
+        )
+        x_mid_max = 0.5 * (sample_max + optimal_value)
+        ax.text(
+            x_mid_max,
+            line_y_max,
+            f"{sign_max}{n_sigma_max:.2f}$\\sigma$",
+            ha="center",
+            va="bottom",
+            fontsize=10,
+            color="black",
+            fontweight="bold",
+        )
+        ax.annotate(
+            "to distribution tail",
+            xy=(x_mid_max, line_y_max),
+            xytext=(0, -3),
+            textcoords="offset points",
+            ha="center",
+            va="top",
+            fontsize=8,
+            color="black",
+        )
+
+
+def plot_qoi_histogram(checkpoint_file, reg_file, goal_file, budget, device, compute_dtype, args):
+    print(f"Generating dual-objective histogram plots ({args.plot_mode})...")
 
     if not os.path.exists(checkpoint_file):
         print(f"Error: {checkpoint_file} not found.")
@@ -243,68 +399,120 @@ def plot_qoi_histogram(checkpoint_file, reg_file, goal_file, budget, args):
     rand_data = np.loadtxt(checkpoint_file)
     if rand_data.ndim == 1:
         rand_data = rand_data.reshape(1, -1)
+    if rand_data.shape[1] < 2:
+        raise ValueError(
+            f"QOI checkpoint {checkpoint_file} must have two columns: reg_obj goal_obj"
+        )
 
     rand_reg_vals = rand_data[:, 0]
     rand_goal_vals = rand_data[:, 1]
     valid_reg = rand_reg_vals[~np.isinf(rand_reg_vals)]
     valid_goal = rand_goal_vals[~np.isinf(rand_goal_vals)]
 
-    reg_config, reg_opt_reg_obj, reg_opt_goal_obj = get_truncated_config(reg_file, budget)
-    del reg_config
-    goal_config, goal_opt_reg_obj, goal_opt_goal_obj = get_truncated_config(goal_file, budget)
-    del goal_config
+    metrics = resolve_optimal_metrics(
+        reg_file, goal_file, budget, device, compute_dtype, args.r_sq, args
+    )
+    reg_opt_reg_obj = metrics["reg_opt_reg_obj"]
+    reg_opt_goal_obj = metrics["reg_opt_goal_obj"]
+    goal_opt_reg_obj = metrics["goal_opt_reg_obj"]
+    goal_opt_goal_obj = metrics["goal_opt_goal_obj"]
 
     sns.set_palette("colorblind")
     color_hist = "silver"
     color_standard_opt = sns.color_palette("colorblind")[0]
     color_goal_opt = sns.color_palette("colorblind")[2]
+    color_uniform = sns.color_palette("colorblind")[1]
 
     if args.plot_mode == "both":
-        fig, axes = plt.subplots(1, 2, figsize=(10, 4))
+        fig, axes = plt.subplots(1, 2, figsize=(10, 4), dpi=300)
         ax1, ax2 = axes
     else:
-        fig, ax = plt.subplots(1, 1, figsize=(5, 4))
+        fig, ax = plt.subplots(1, 1, figsize=(5, 4), dpi=300)
 
-    opt_label1 = "Standard Opt. Configuration" if args.plot_mode == "both" else "Optimal Configuration"
-    opt_label2 = "Goal-Oriented Opt. Configuration" if args.plot_mode == "both" else "Optimal Configuration"
     legend_loc = "center right" if args.plot_mode == "both" else "best"
 
     if args.plot_mode in ["both", "standard"]:
         curr_ax = ax1 if args.plot_mode == "both" else ax
         if len(valid_reg) > 0:
             curr_ax.hist(
-                valid_reg, bins=50, color=color_hist, alpha=0.7, edgecolor="black",
-                label="Random Configurations", density=True,
+                valid_reg,
+                bins=50,
+                color=color_hist,
+                alpha=0.7,
+                edgecolor="black",
+                label="Random Configurations",
+                density=True,
             )
         if reg_opt_reg_obj is not None and not np.isinf(reg_opt_reg_obj):
-            curr_ax.axvline(reg_opt_reg_obj, color=color_standard_opt, linestyle="dashed", linewidth=3, label=opt_label1)
+            curr_ax.axvline(
+                reg_opt_reg_obj,
+                color=color_standard_opt,
+                linestyle="dashed",
+                linewidth=3,
+                label="D-Optimal Optimal",
+            )
+        if args.uniform_value is not None:
+            curr_ax.axvline(
+                args.uniform_value,
+                color=color_uniform,
+                linestyle="dashed",
+                linewidth=3,
+                label="Uniform Configuration",
+            )
         if args.plot_mode == "both" and goal_opt_reg_obj is not None and not np.isinf(goal_opt_reg_obj):
-            curr_ax.axvline(goal_opt_reg_obj, color=color_goal_opt, linestyle="dashed", linewidth=3, label=opt_label2)
+            curr_ax.axvline(
+                goal_opt_reg_obj,
+                color=color_goal_opt,
+                linestyle="dashed",
+                linewidth=3,
+                label="QOI Optimal (cross)",
+            )
         curr_ax.set_xlabel("D-Optimal Objective Value")
         curr_ax.set_ylabel("Probability Density")
         curr_ax.ticklabel_format(axis="y", style="sci", scilimits=(0, 0), useMathText=True)
         curr_ax.ticklabel_format(axis="x", style="sci", scilimits=(0, 0), useMathText=True)
         curr_ax.legend(loc=legend_loc, frameon=True, shadow=True)
-        curr_ax.set_ylim(0, curr_ax.get_ylim()[1] * 1.25)
+        y_max1 = curr_ax.get_ylim()[1]
+        curr_ax.set_ylim(0, y_max1 * 1.25)
+        _add_sigma_brackets(curr_ax, valid_reg, reg_opt_reg_obj, y_max1)
         curr_ax.grid(True, alpha=0.3)
 
     if args.plot_mode in ["both", "goal"]:
         curr_ax = ax2 if args.plot_mode == "both" else ax
         if len(valid_goal) > 0:
             curr_ax.hist(
-                valid_goal, bins=50, color=color_hist, alpha=0.7, edgecolor="black",
-                label="Random Configurations", density=True,
+                valid_goal,
+                bins=50,
+                color=color_hist,
+                alpha=0.7,
+                edgecolor="black",
+                label="Random Configurations",
+                density=True,
             )
         if goal_opt_goal_obj is not None and not np.isinf(goal_opt_goal_obj):
-            curr_ax.axvline(goal_opt_goal_obj, color=color_goal_opt, linestyle="solid", linewidth=2.5, label=opt_label2)
+            curr_ax.axvline(
+                goal_opt_goal_obj,
+                color=color_goal_opt,
+                linestyle="dashed",
+                linewidth=3,
+                label="QOI Optimal",
+            )
         if args.plot_mode == "both" and reg_opt_goal_obj is not None and not np.isinf(reg_opt_goal_obj):
-            curr_ax.axvline(reg_opt_goal_obj, color=color_standard_opt, linestyle="dashed", linewidth=2.5, label="Standard Opt. Configuration")
+            curr_ax.axvline(
+                reg_opt_goal_obj,
+                color=color_standard_opt,
+                linestyle="dashed",
+                linewidth=3,
+                label="D-Optimal Optimal (cross)",
+            )
         curr_ax.set_xlabel("Goal-Oriented Objective Value")
         curr_ax.set_ylabel("Probability Density")
         curr_ax.ticklabel_format(axis="y", style="sci", scilimits=(0, 0), useMathText=True)
         curr_ax.ticklabel_format(axis="x", style="sci", scilimits=(0, 0), useMathText=True)
         curr_ax.legend(loc=legend_loc, frameon=True, shadow=True)
-        curr_ax.set_ylim(0, curr_ax.get_ylim()[1] * 1.25)
+        y_max2 = curr_ax.get_ylim()[1]
+        curr_ax.set_ylim(0, y_max2 * 1.25)
+        _add_sigma_brackets(curr_ax, valid_goal, goal_opt_goal_obj, y_max2)
         curr_ax.grid(True, alpha=0.3)
 
     plt.tight_layout()
@@ -368,78 +576,7 @@ def plot_histogram(checkpoint_file, optimal_value, uniform_value, budget, args):
 
     y_max = ax.get_ylim()[1]
     ax.set_ylim(0, y_max * 1.25)
-
-    if optimal_value is not None and len(valid_reg) >= 2:
-        sample_mean = np.mean(valid_reg)
-        sample_stdev = np.std(valid_reg, ddof=1)
-        if sample_stdev > 0:
-            line_y_mean = 0.45 * y_max * 1.25
-            n_sigma = (optimal_value - sample_mean) / sample_stdev
-            sign = "+" if n_sigma >= 0 else ""
-            ax.plot(
-                [sample_mean, optimal_value],
-                [line_y_mean, line_y_mean],
-                color="black",
-                linestyle=":",
-                linewidth=1.5,
-                zorder=5,
-            )
-            x_mid_mean = 0.5 * (sample_mean + optimal_value)
-            ax.text(
-                x_mid_mean,
-                line_y_mean,
-                f"{sign}{n_sigma:.2f}$\\sigma$",
-                ha="center",
-                va="bottom",
-                fontsize=10,
-                color="black",
-                fontweight="bold",
-            )
-            ax.annotate(
-                "to distribution mean",
-                xy=(x_mid_mean, line_y_mean),
-                xytext=(0, -3),  # spacing below line (points); more negative = further down
-                textcoords="offset points",
-                ha="center",
-                va="top",
-                fontsize=8,
-                color="black",
-            )
-
-            sample_max = np.max(valid_reg)
-            if sample_max != optimal_value:
-                line_y_max = 0.60 * y_max * 1.25
-                n_sigma_max = (optimal_value - sample_max) / sample_stdev
-                sign_max = "+" if n_sigma_max >= 0 else ""
-                ax.plot(
-                    [sample_max, optimal_value],
-                    [line_y_max, line_y_max],
-                    color="black",
-                    linestyle=":",
-                    linewidth=1.5,
-                    zorder=5,
-                )
-                x_mid_max = 0.5 * (sample_max + optimal_value)
-                ax.text(
-                    x_mid_max,
-                    line_y_max,
-                    f"{sign_max}{n_sigma_max:.2f}$\\sigma$",
-                    ha="center",
-                    va="bottom",
-                    fontsize=10,
-                    color="black",
-                    fontweight="bold",
-                )
-                ax.annotate(
-                    "to distribution tail",
-                    xy=(x_mid_max, line_y_max),
-                    xytext=(0, -3),  # spacing below line (points); more negative = further down
-                    textcoords="offset points",
-                    ha="center",
-                    va="top",
-                    fontsize=8,
-                    color="black",
-                )
+    _add_sigma_brackets(ax, valid_reg, optimal_value, y_max)
     ax.grid(True, alpha=0.3)
 
     plt.tight_layout()
@@ -474,8 +611,8 @@ def main():
     )
     parser.add_argument("--h5_store_A_inv", type=str, default="", help="HDF5 path to A^{-1} (QOI mode).")
     parser.add_argument("--h5_store_B", type=str, default="", help="HDF5 path to B (QOI mode).")
-    parser.add_argument("--reg_optimal_file", type=str, default="", help="D-optimal greedy checkpoint (QOI plots).")
-    parser.add_argument("--goal_optimal_file", type=str, default="", help="QOI greedy checkpoint (QOI plots).")
+    parser.add_argument("--reg_optimal_file", type=str, default="", help="D-optimal greedy checkpoint (or cross-eval output).")
+    parser.add_argument("--goal_optimal_file", type=str, default="", help="QOI greedy checkpoint (or cross-eval output).")
     parser.add_argument(
         "--plot_mode",
         type=str,
@@ -512,6 +649,8 @@ def main():
                     args.reg_optimal_file,
                     args.goal_optimal_file,
                     args.budget,
+                    device,
+                    compute_dtype,
                     args,
                 )
             else:
@@ -678,6 +817,8 @@ def main():
                         args.reg_optimal_file,
                         args.goal_optimal_file,
                         args.budget,
+                        device,
+                        compute_dtype,
                         args,
                     )
                 else:

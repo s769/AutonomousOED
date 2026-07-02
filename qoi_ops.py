@@ -147,3 +147,86 @@ def evaluate_config(config, h5_k, B_np, A_inv_np, Nt, r_sq, device, dtype, build
         torch.cuda.empty_cache()
 
     return reg_obj, goal_obj, None
+
+
+def allocate_qoi_candidate_buffers(max_size, nq_dim, dtype, device, num_buffers=2):
+    """Pre-allocate double-buffered QOI workspace for pipelined candidate evaluation."""
+    return {
+        "L_temp": [
+            torch.empty((max_size, max_size), dtype=dtype, device=device)
+            for _ in range(num_buffers)
+        ],
+        "pinned_H": [
+            torch.empty((max_size, nq_dim), dtype=dtype).pin_memory()
+            for _ in range(num_buffers)
+        ],
+        "H_temp": [
+            torch.empty((max_size, nq_dim), dtype=dtype, device=device)
+            for _ in range(num_buffers)
+        ],
+        "X": [
+            torch.empty((max_size, nq_dim), dtype=dtype, device=device)
+            for _ in range(num_buffers)
+        ],
+        "M_core": [
+            torch.empty((nq_dim, nq_dim), dtype=dtype, device=device)
+            for _ in range(num_buffers)
+        ],
+    }
+
+
+def make_synthetic_qoi_auxiliary(n_rows, nq_dim, dtype, device, seed=0):
+    """Create in-memory B and A^{-1} for micro-benchmarks without HDF5."""
+    rng = np.random.RandomState(seed)
+    b_np = rng.randn(n_rows, nq_dim).astype(
+        np.float64 if dtype == torch.float64 else np.float32
+    )
+    a = rng.randn(nq_dim, nq_dim).astype(b_np.dtype)
+    a = a @ a.T + nq_dim * np.eye(nq_dim, dtype=b_np.dtype)
+    a_inv_np = np.linalg.inv(a).astype(b_np.dtype)
+    a_inv = torch.from_numpy(a_inv_np).to(device=device, dtype=dtype)
+    identity_nq = torch.eye(nq_dim, device=device, dtype=dtype)
+    return b_np, a_inv, identity_nq
+
+
+def score_goal_from_schur_buffers(
+    buf_idx,
+    qoi_bufs,
+    L_S,
+    l_inv_k_si,
+    l_block,
+    b_np,
+    s_indices,
+    candidate_idx,
+    a_inv,
+    identity_nq,
+    r_sq,
+    k,
+    nt,
+):
+    """Evaluate goal score after a Schur complement Cholesky update."""
+    temp_size = (k + 1) * nt
+    fill_h_submatrix_pinned(
+        b_np, nt, s_indices, candidate_idx, qoi_bufs["pinned_H"][buf_idx].numpy()
+    )
+    assemble_candidate_cholesky(
+        qoi_bufs["L_temp"][buf_idx],
+        L_S,
+        l_inv_k_si,
+        l_block,
+        k,
+        nt,
+    )
+    qoi_bufs["H_temp"][buf_idx][:temp_size, :].copy_(
+        qoi_bufs["pinned_H"][buf_idx][:temp_size, :], non_blocking=True
+    )
+    return compute_goal_score(
+        qoi_bufs["L_temp"][buf_idx],
+        qoi_bufs["H_temp"][buf_idx],
+        a_inv,
+        identity_nq,
+        r_sq,
+        qoi_bufs["X"][buf_idx],
+        qoi_bufs["M_core"][buf_idx],
+        temp_size,
+    )
