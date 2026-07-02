@@ -9,6 +9,7 @@ from tqdm import tqdm
 import seaborn as sns
 
 from cuda_device import resolve_local_rank, resolve_torch_device
+from qoi_ops import evaluate_config
 
 # --- Standardized Styling ---
 sns.set_context("paper", font_scale=1.3)
@@ -160,10 +161,33 @@ def pre_screen_sensors(h5_k, Nt, indices, device, dtype):
     return valid_sensors
 
 
+def build_k_submatrix_from_h5(h5_dset, Nt, S_indices, device, r_sq, dtype):
+    current_size = len(S_indices) * Nt
+    K_S = torch.zeros((current_size, current_size), dtype=dtype, device=device)
+
+    for row_idx, s_row in enumerate(S_indices):
+        for col_idx in range(row_idx, len(S_indices)):
+            s_col = S_indices[col_idx]
+            fetch_row, fetch_col = min(s_row, s_col), max(s_row, s_col)
+            block = get_block_from_h5(h5_dset, Nt, fetch_row, fetch_col, device, dtype)
+            if s_row > s_col:
+                block = block.T
+            scaled_block = r_sq * block
+            r_start, c_start = row_idx * Nt, col_idx * Nt
+            K_S[r_start : r_start + Nt, c_start : c_start + Nt] = scaled_block
+            if col_idx > row_idx:
+                K_S[c_start : c_start + Nt, r_start : r_start + Nt] = scaled_block.T
+
+    K_S.diagonal().add_(1.0)
+    return K_S
+
 
 def _append_checkpoint_line(path, value):
     with open(path, "a") as f:
-        np.savetxt(f, [[value]], fmt="%.6e")
+        if np.ndim(value) == 0 or (hasattr(value, "__len__") and len(value) == 1):
+            np.savetxt(f, [[value]], fmt="%.6e")
+        else:
+            np.savetxt(f, [value], fmt="%.6e")
         f.flush()
         os.fsync(f.fileno())
 
@@ -195,6 +219,98 @@ class RankCheckpointMerger:
             open(rank_path, "w").close()
             self.offsets[rank] = 0
 
+
+def get_truncated_config(filepath, budget):
+    data = np.loadtxt(filepath)[:].astype(float)
+    indices = data[:, 0].astype(int)
+    if len(indices) < budget:
+        print(f"Warning: File {filepath} only has {len(indices)} sensors. Budget is {budget}.")
+        if data.shape[1] >= 3:
+            return indices.tolist(), data[-1, 1], data[-1, 2]
+        return indices.tolist(), data[-1, 1], None
+    if data.shape[1] >= 3:
+        return indices[:budget].tolist(), data[budget - 1, 1], data[budget - 1, 2]
+    return indices[:budget].tolist(), data[budget - 1, 1], None
+
+
+def plot_qoi_histogram(checkpoint_file, reg_file, goal_file, budget, args):
+    print(f"Generating '{args.plot_mode}' QOI histogram plots...")
+
+    if not os.path.exists(checkpoint_file):
+        print(f"Error: {checkpoint_file} not found.")
+        return
+
+    rand_data = np.loadtxt(checkpoint_file)
+    if rand_data.ndim == 1:
+        rand_data = rand_data.reshape(1, -1)
+
+    rand_reg_vals = rand_data[:, 0]
+    rand_goal_vals = rand_data[:, 1]
+    valid_reg = rand_reg_vals[~np.isinf(rand_reg_vals)]
+    valid_goal = rand_goal_vals[~np.isinf(rand_goal_vals)]
+
+    reg_config, reg_opt_reg_obj, reg_opt_goal_obj = get_truncated_config(reg_file, budget)
+    del reg_config
+    goal_config, goal_opt_reg_obj, goal_opt_goal_obj = get_truncated_config(goal_file, budget)
+    del goal_config
+
+    sns.set_palette("colorblind")
+    color_hist = "silver"
+    color_standard_opt = sns.color_palette("colorblind")[0]
+    color_goal_opt = sns.color_palette("colorblind")[2]
+
+    if args.plot_mode == "both":
+        fig, axes = plt.subplots(1, 2, figsize=(10, 4))
+        ax1, ax2 = axes
+    else:
+        fig, ax = plt.subplots(1, 1, figsize=(5, 4))
+
+    opt_label1 = "Standard Opt. Configuration" if args.plot_mode == "both" else "Optimal Configuration"
+    opt_label2 = "Goal-Oriented Opt. Configuration" if args.plot_mode == "both" else "Optimal Configuration"
+    legend_loc = "center right" if args.plot_mode == "both" else "best"
+
+    if args.plot_mode in ["both", "standard"]:
+        curr_ax = ax1 if args.plot_mode == "both" else ax
+        if len(valid_reg) > 0:
+            curr_ax.hist(
+                valid_reg, bins=50, color=color_hist, alpha=0.7, edgecolor="black",
+                label="Random Configurations", density=True,
+            )
+        if reg_opt_reg_obj is not None and not np.isinf(reg_opt_reg_obj):
+            curr_ax.axvline(reg_opt_reg_obj, color=color_standard_opt, linestyle="dashed", linewidth=3, label=opt_label1)
+        if args.plot_mode == "both" and goal_opt_reg_obj is not None and not np.isinf(goal_opt_reg_obj):
+            curr_ax.axvline(goal_opt_reg_obj, color=color_goal_opt, linestyle="dashed", linewidth=3, label=opt_label2)
+        curr_ax.set_xlabel("D-Optimal Objective Value")
+        curr_ax.set_ylabel("Probability Density")
+        curr_ax.ticklabel_format(axis="y", style="sci", scilimits=(0, 0), useMathText=True)
+        curr_ax.ticklabel_format(axis="x", style="sci", scilimits=(0, 0), useMathText=True)
+        curr_ax.legend(loc=legend_loc, frameon=True, shadow=True)
+        curr_ax.set_ylim(0, curr_ax.get_ylim()[1] * 1.25)
+        curr_ax.grid(True, alpha=0.3)
+
+    if args.plot_mode in ["both", "goal"]:
+        curr_ax = ax2 if args.plot_mode == "both" else ax
+        if len(valid_goal) > 0:
+            curr_ax.hist(
+                valid_goal, bins=50, color=color_hist, alpha=0.7, edgecolor="black",
+                label="Random Configurations", density=True,
+            )
+        if goal_opt_goal_obj is not None and not np.isinf(goal_opt_goal_obj):
+            curr_ax.axvline(goal_opt_goal_obj, color=color_goal_opt, linestyle="solid", linewidth=2.5, label=opt_label2)
+        if args.plot_mode == "both" and reg_opt_goal_obj is not None and not np.isinf(reg_opt_goal_obj):
+            curr_ax.axvline(reg_opt_goal_obj, color=color_standard_opt, linestyle="dashed", linewidth=2.5, label="Standard Opt. Configuration")
+        curr_ax.set_xlabel("Goal-Oriented Objective Value")
+        curr_ax.set_ylabel("Probability Density")
+        curr_ax.ticklabel_format(axis="y", style="sci", scilimits=(0, 0), useMathText=True)
+        curr_ax.ticklabel_format(axis="x", style="sci", scilimits=(0, 0), useMathText=True)
+        curr_ax.legend(loc=legend_loc, frameon=True, shadow=True)
+        curr_ax.set_ylim(0, curr_ax.get_ylim()[1] * 1.25)
+        curr_ax.grid(True, alpha=0.3)
+
+    plt.tight_layout()
+    plot_path = f"oed_histogram_{args.plot_mode}.pdf"
+    plt.savefig(plot_path, dpi=300)
+    print(f"Histogram saved to {plot_path}")
 
 
 def plot_histogram(checkpoint_file, optimal_value, uniform_value, budget, args):
@@ -349,7 +465,30 @@ def main():
     parser.add_argument("--plot_only", action="store_true", help="Skip computation, just plot existing checkpoint file.")
     parser.add_argument("--no_plot", action="store_true", help="Skip plotting at the end.")
     parser.add_argument("--uniform_value", type=float, required=False, help="Uniform grid value of the D-optimal objective.")
+    parser.add_argument(
+        "--objective",
+        type=str,
+        choices=["doptimal", "qoi"],
+        default="doptimal",
+        help="Sample generation mode: D-optimal only or dual reg/goal objectives.",
+    )
+    parser.add_argument("--h5_store_A_inv", type=str, default="", help="HDF5 path to A^{-1} (QOI mode).")
+    parser.add_argument("--h5_store_B", type=str, default="", help="HDF5 path to B (QOI mode).")
+    parser.add_argument("--reg_optimal_file", type=str, default="", help="D-optimal greedy checkpoint (QOI plots).")
+    parser.add_argument("--goal_optimal_file", type=str, default="", help="QOI greedy checkpoint (QOI plots).")
+    parser.add_argument(
+        "--plot_mode",
+        type=str,
+        choices=["both", "standard", "goal"],
+        default="both",
+        help="Which objective histogram to plot in QOI mode.",
+    )
+
     args = parser.parse_args()
+
+    if args.objective == "qoi" and not args.plot_only:
+        if not args.h5_store_A_inv or not args.h5_store_B:
+            raise ValueError("QOI mode requires --h5_store_A_inv and --h5_store_B")
 
     comm = MPI.COMM_WORLD
     rank = comm.Get_rank()
@@ -365,9 +504,20 @@ def main():
 
     if args.plot_only:
         if rank == 0:
-            plot_histogram(
-                args.checkpoint_file, args.optimal_value, args.uniform_value, args.budget, args
-            )
+            if args.objective == "qoi":
+                if not args.reg_optimal_file or not args.goal_optimal_file:
+                    raise ValueError("QOI plot_only requires --reg_optimal_file and --goal_optimal_file")
+                plot_qoi_histogram(
+                    args.checkpoint_file,
+                    args.reg_optimal_file,
+                    args.goal_optimal_file,
+                    args.budget,
+                    args,
+                )
+            else:
+                plot_histogram(
+                    args.checkpoint_file, args.optimal_value, args.uniform_value, args.budget, args
+                )
         return
     # --- HDF5 POSIX I/O Initialization ---
     try:
@@ -428,24 +578,81 @@ def main():
     worker_rng = np.random.RandomState(args.seed + rank * 1000)
     rank_checkpoint = f"{args.checkpoint_file}.rank{rank}"
 
+    B_np = None
+    A_inv_np = None
+    if args.objective == "qoi" and local_samples_needed > 0:
+        if rank == 0:
+            print("Pre-loading B and A_inv to CPU RAM...")
+        with h5py.File(args.h5_store_A_inv, mode="r", rdcc_nbytes=0) as h5_a:
+            dset_a = "A_inv" if "A_inv" in h5_a else list(h5_a.keys())[0]
+            A_inv_np = h5_a[dset_a][:]
+        with h5py.File(args.h5_store_B, mode="r", rdcc_nbytes=0) as h5_b:
+            dset_b = "B" if "B" in h5_b else list(h5_b.keys())[0]
+            B_np = h5_b[dset_b][:]
+
     iterator = tqdm(range(local_samples_needed), desc=f"Rank {rank} Computing") if rank == 0 else range(local_samples_needed)
 
     try:
         for _ in iterator:
-            while True:
-                config, reg_obj = build_random_config_sequentially(
-                    h5_k, Nt, available_indices, args.budget, device, compute_dtype, args.r_sq, worker_rng
-                )
+            if args.objective == "doptimal":
+                while True:
+                    config, reg_obj = build_random_config_sequentially(
+                        h5_k, Nt, available_indices, args.budget, device, compute_dtype, args.r_sq, worker_rng
+                    )
 
-                if config is not None and not np.isinf(reg_obj):
-                    local_results.append(reg_obj)
-                    _append_checkpoint_line(rank_checkpoint, reg_obj)
+                    if config is not None and not np.isinf(reg_obj):
+                        local_results.append(reg_obj)
+                        _append_checkpoint_line(rank_checkpoint, reg_obj)
+                        if rank == 0:
+                            checkpoint_merger.merge_new()
+                        break
+                    local_cornered_retries += 1
+                    if rank == 0:
+                        print(f"[Retry] Rank {rank}: Cornered! Restarting configuration buildup...")
+            else:
+                while True:
+                    config = worker_rng.choice(
+                        available_indices, args.budget, replace=False
+                    ).tolist()
+                    reg_obj, goal_obj, bad_idx = evaluate_config(
+                        config,
+                        h5_k,
+                        B_np,
+                        A_inv_np,
+                        Nt,
+                        args.r_sq,
+                        device,
+                        compute_dtype,
+                        build_k_submatrix_from_h5,
+                    )
+
+                    while np.isinf(reg_obj):
+                        local_cornered_retries += 1
+                        if bad_idx is not None and 0 <= bad_idx < len(config):
+                            old_sensor = config[bad_idx]
+                            replacement_pool = list(set(available_indices) - set(config))
+                            config[bad_idx] = worker_rng.choice(replacement_pool)
+                        else:
+                            config = worker_rng.choice(
+                                available_indices, args.budget, replace=False
+                            ).tolist()
+                        reg_obj, goal_obj, bad_idx = evaluate_config(
+                            config,
+                            h5_k,
+                            B_np,
+                            A_inv_np,
+                            Nt,
+                            args.r_sq,
+                            device,
+                            compute_dtype,
+                            build_k_submatrix_from_h5,
+                        )
+
+                    local_results.append([reg_obj, goal_obj])
+                    _append_checkpoint_line(rank_checkpoint, [reg_obj, goal_obj])
                     if rank == 0:
                         checkpoint_merger.merge_new()
                     break
-                local_cornered_retries += 1
-                if rank == 0:
-                    print(f"[Retry] Rank {rank}: Cornered! Restarting configuration buildup...")
 
         all_results = comm.gather(local_results, root=0)
         total_retries = comm.reduce(local_cornered_retries, op=MPI.SUM, root=0)
@@ -463,11 +670,22 @@ def main():
                 print("=" * 40 + "\n")
 
             if not args.no_plot:
-                if args.optimal_value is None:
-                    raise ValueError("--optimal_value is required unless --no_plot is set.")
-                plot_histogram(
-                    args.checkpoint_file, args.optimal_value, args.uniform_value, args.budget, args
-                )
+                if args.objective == "qoi":
+                    if not args.reg_optimal_file or not args.goal_optimal_file:
+                        raise ValueError("QOI plotting requires --reg_optimal_file and --goal_optimal_file")
+                    plot_qoi_histogram(
+                        args.checkpoint_file,
+                        args.reg_optimal_file,
+                        args.goal_optimal_file,
+                        args.budget,
+                        args,
+                    )
+                else:
+                    if args.optimal_value is None:
+                        raise ValueError("--optimal_value is required unless --no_plot is set.")
+                    plot_histogram(
+                        args.checkpoint_file, args.optimal_value, args.uniform_value, args.budget, args
+                    )
             
     finally:
         if 'h5_file_K' in locals():

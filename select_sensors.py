@@ -10,6 +10,11 @@ import os
 from cuda_device import resolve_local_rank, resolve_torch_device
 from h5_batch_io import build_si_read_plan, load_ii_block, load_si_column_blocks
 from pipelined_loader import PipelinedLoader
+from qoi_ops import (
+    assemble_candidate_cholesky,
+    compute_goal_score,
+    fill_h_submatrix_pinned,
+)
 
 
 def make_si_read_context(s_indices, nt, torch_h5_dtype):
@@ -63,7 +68,29 @@ def main():
     parser.add_argument(
         "--precision", type=str, choices=["single", "double"], default="double"
     )
+    parser.add_argument(
+        "--objective",
+        type=str,
+        choices=["doptimal", "qoi"],
+        default="doptimal",
+        help="Greedy objective: D-optimal log|K_S| or goal-oriented QOI.",
+    )
+    parser.add_argument(
+        "--h5_store_A_inv",
+        type=str,
+        default=None,
+        help="HDF5 path to A^{-1} (required for --objective qoi).",
+    )
+    parser.add_argument(
+        "--h5_store_B",
+        type=str,
+        default=None,
+        help="HDF5 path to B = G @ F_q (required for --objective qoi).",
+    )
     args = parser.parse_args()
+
+    if args.objective == "qoi" and (not args.h5_store_A_inv or not args.h5_store_B):
+        raise ValueError("--objective qoi requires --h5_store_A_inv and --h5_store_B")
 
     comm = MPI.COMM_WORLD
     rank = comm.Get_rank()
@@ -100,6 +127,31 @@ def main():
             print(f"Error opening HDF5: {e}")
         comm.Abort()
         return
+
+    B_np = None
+    A_inv = None
+    identity_nq = None
+    Nq_dim = 0
+    if args.objective == "qoi":
+        try:
+            if rank == 0:
+                print("Pre-loading A_inv and B matrices into memory on each rank...")
+            with h5py.File(args.h5_store_A_inv, mode="r", rdcc_nbytes=0) as h5_a:
+                dset_a = "A_inv" if "A_inv" in h5_a else list(h5_a.keys())[0]
+                A_inv_np = h5_a[dset_a][:]
+            with h5py.File(args.h5_store_B, mode="r", rdcc_nbytes=0) as h5_b:
+                dset_b = "B" if "B" in h5_b else list(h5_b.keys())[0]
+                B_np = h5_b[dset_b][:]
+            Nq_dim = A_inv_np.shape[0]
+            A_inv = torch.from_numpy(A_inv_np).to(device=device, dtype=compute_dtype)
+            identity_nq = torch.eye(Nq_dim, device=device, dtype=compute_dtype)
+            if rank == 0:
+                print(f"QOI matrices loaded (Nq={Nq_dim}).")
+        except Exception as e:
+            if rank == 0:
+                print(f"Error opening QOI HDF5 stores: {e}")
+            comm.Abort()
+            return
 
     all_indices = list(range(Nd))
     candidates_per_worker = math.ceil(Nd / size)
@@ -151,6 +203,33 @@ def main():
     # Pre-allocate Cholesky out buffers
     dummy_info = [torch.empty((), dtype=torch.int32, device=device) for _ in range(2)]
 
+    L_temp_bufs = None
+    pinned_H = None
+    H_temp_bufs = None
+    X_bufs = None
+    M_core_bufs = None
+    if args.objective == "qoi":
+        L_temp_bufs = [
+            torch.empty((max_size, max_size), dtype=compute_dtype, device=device)
+            for _ in range(2)
+        ]
+        pinned_H = [
+            torch.empty((max_size, Nq_dim), dtype=compute_dtype).pin_memory()
+            for _ in range(2)
+        ]
+        H_temp_bufs = [
+            torch.empty((max_size, Nq_dim), dtype=compute_dtype, device=device)
+            for _ in range(2)
+        ]
+        X_bufs = [
+            torch.empty((max_size, Nq_dim), dtype=compute_dtype, device=device)
+            for _ in range(2)
+        ]
+        M_core_bufs = [
+            torch.empty((Nq_dim, Nq_dim), dtype=compute_dtype, device=device)
+            for _ in range(2)
+        ]
+
     # Explicit CUDA streams for overlap
     streams = []
     gpu_done_events = []
@@ -162,7 +241,8 @@ def main():
 
     if rank == 0:
         cuda_visible = os.environ.get("CUDA_VISIBLE_DEVICES", "(unset)")
-        print(f"--- Low-Memory Pipelined Selection (Rank 0 on {device}) ---")
+        obj_label = "QOI Goal-Oriented" if args.objective == "qoi" else "D-Optimal"
+        print(f"--- Low-Memory Pipelined {obj_label} Selection (Rank 0 on {device}) ---")
         print(
             f"MPI size={size}, local_rank={local_rank}, "
             f"CUDA_VISIBLE_DEVICES={cuda_visible}"
@@ -193,7 +273,10 @@ def main():
         L_S_global[:current_k_size, :current_k_size] = K_S_rebuilt
         L_S = L_S_global[:current_k_size, :current_k_size]
 
-        current_log_det = 2 * torch.sum(torch.log(torch.diag(L_S)))
+        if args.objective == "doptimal":
+            current_log_det = 2 * torch.sum(torch.log(torch.diag(L_S)))
+        elif rank == 0 and log_dets:
+            current_log_det = log_dets[-1]
         del K_S_rebuilt
         torch.cuda.empty_cache()
 
@@ -265,6 +348,11 @@ def main():
                         before_load = gpu_done_events[next_b].synchronize
                     loader.start_async(c + 1, buf_idx=next_b, before_load=before_load)
 
+                if args.objective == "qoi":
+                    fill_h_submatrix_pinned(
+                        B_np, Nt, S_indices, i, pinned_H[curr_b].numpy()
+                    )
+
                 # Slice buffers to current active K size
                 curr_Si_raw = K_Si_gpu_raw[curr_b][: k * Nt, :] if k > 0 else None
                 curr_Si_math = K_Si_gpu_math[curr_b][: k * Nt, :] if k > 0 else None
@@ -307,9 +395,33 @@ def main():
                         out=(K_ii_gpu_math[curr_b], dummy_info[curr_b]),
                     )
 
-                    current_score = 2 * torch.sum(
-                        torch.log(torch.diag(K_ii_gpu_math[curr_b]))
-                    )
+                    if args.objective == "doptimal":
+                        current_score = 2 * torch.sum(
+                            torch.log(torch.diag(K_ii_gpu_math[curr_b]))
+                        )
+                    else:
+                        temp_size = (k + 1) * Nt
+                        assemble_candidate_cholesky(
+                            L_temp_bufs[curr_b],
+                            L_S,
+                            curr_Si_math if k > 0 else None,
+                            K_ii_gpu_math[curr_b],
+                            k,
+                            Nt,
+                        )
+                        H_temp_bufs[curr_b][:temp_size, :].copy_(
+                            pinned_H[curr_b][:temp_size, :], non_blocking=True
+                        )
+                        current_score = compute_goal_score(
+                            L_temp_bufs[curr_b],
+                            H_temp_bufs[curr_b],
+                            A_inv,
+                            identity_nq,
+                            args.r_sq,
+                            X_bufs[curr_b],
+                            M_core_bufs[curr_b],
+                            temp_size,
+                        )
 
                     is_better = current_score > best_tracker_gpu[curr_b][0]
                     best_tracker_gpu[curr_b][0] = torch.where(
@@ -384,7 +496,10 @@ def main():
                 break
 
             S_indices.append(best_candidate_idx)
-            current_log_det += new_gain
+            if args.objective == "doptimal":
+                current_log_det += new_gain
+            else:
+                current_log_det = new_gain
 
             # --- ONE-TIME SYNCHRONOUS L_S UPDATE ---
             col_start = best_candidate_idx * Nt

@@ -6,21 +6,23 @@ import numpy as np
 from tqdm import tqdm
 
 
-def create_dummy_h5(filename, total_candidates, Nt, precision, seed):
+def create_dummy_h5(filename, total_candidates, Nt, precision, seed, nq_dim=32):
     dtype = np.float64 if precision == "double" else np.float32
 
     rows = total_candidates * Nt
     cols = total_candidates * Nt
 
     print("--- Generating 2D Chunked HDF5 Dummy Data ---")
-    print(f"File:   {filename}")
-    print(f"Shape:  ({rows}, {cols})")
-    print(f"Chunks: ({Nt}, {Nt})")
-    print(f"Dtype:  {dtype.__name__}")
+    print(f"K file:  {filename}")
+    print(f"Shape:   ({rows}, {cols})")
+    print(f"Chunks:  ({Nt}, {Nt})")
+    print(f"Dtype:   {dtype.__name__}")
+    if nq_dim:
+        print(f"QOI Nq:  {nq_dim}")
 
     bytes_per_element = np.dtype(dtype).itemsize
     total_bytes = rows * cols * bytes_per_element
-    print(f"Estimated File Size: {total_bytes / (1024**3):.2f} GB")
+    print(f"Estimated K size: {total_bytes / (1024**3):.2f} GB")
     print("-" * 45)
 
     out_dir = os.path.dirname(os.path.abspath(filename))
@@ -39,7 +41,25 @@ def create_dummy_h5(filename, total_candidates, Nt, precision, seed):
             dummy_data = rng.randn(rows, Nt).astype(dtype)
             dset[:, col_start:col_end] = dummy_data
 
-    print(f"\nSuccess! Dummy matrix saved to {filename}")
+    print(f"\nSuccess! K matrix saved to {filename}")
+
+    if nq_dim:
+        base, ext = os.path.splitext(filename)
+        b_file = f"{base}_B{ext or '.h5'}"
+        a_file = f"{base}_A_inv{ext or '.h5'}"
+
+        B = rng.randn(rows, nq_dim).astype(dtype)
+        A = rng.randn(nq_dim, nq_dim).astype(dtype)
+        A = A @ A.T + nq_dim * np.eye(nq_dim, dtype=dtype)
+        A_inv = np.linalg.inv(A).astype(dtype)
+
+        with h5py.File(b_file, "w") as f:
+            f.create_dataset("B", data=B)
+        with h5py.File(a_file, "w") as f:
+            f.create_dataset("A_inv", data=A_inv)
+
+        print(f"QOI B matrix saved to {b_file}")
+        print(f"QOI A_inv saved to {a_file}")
 
 
 if __name__ == "__main__":
@@ -55,6 +75,12 @@ if __name__ == "__main__":
         "--precision", type=str, choices=["single", "double"], default="double"
     )
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument(
+        "--nq_dim",
+        type=int,
+        default=32,
+        help="QoI dimension for companion B and A_inv files (0 to skip).",
+    )
 
     args = parser.parse_args()
 
@@ -64,4 +90,5 @@ if __name__ == "__main__":
         Nt=args.Nt,
         precision=args.precision,
         seed=args.seed,
+        nq_dim=args.nq_dim,
     )
