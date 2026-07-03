@@ -33,9 +33,10 @@ def assemble_candidate_cholesky(L_temp, L_S, L_inv_K_Si, L_block, k, Nt):
         L_temp[:Nt, :Nt].copy_(L_block)
         return
     k_nt = k * Nt
+    temp_size = (k + 1) * Nt
     L_temp[:k_nt, :k_nt].copy_(L_S)
-    L_temp[k_nt:, :k_nt].copy_(L_inv_K_Si.T)
-    L_temp[k_nt:, k_nt:].copy_(L_block)
+    L_temp[k_nt:temp_size, :k_nt].copy_(L_inv_K_Si.T)
+    L_temp[k_nt:temp_size, k_nt:temp_size].copy_(L_block)
 
 
 def compute_goal_score(
