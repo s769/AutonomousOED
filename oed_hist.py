@@ -401,10 +401,10 @@ HIST_BINS = 100
 
 # Canonical dual-panel QOI histogram legend (order preserved).
 QOI_LEGEND_LABELS = (
-    "Random configurations",
+    "Random Configurations",
     "Standard D-Optimal Configuration",
     "Uniform Configuration",
-    "Goal-oriented Optimal Configuration",
+    "Goal-Oriented Optimal Configuration",
 )
 
 
@@ -428,7 +428,7 @@ def _hist_bin_edges(values, ref_values, n_bins=HIST_BINS):
     return np.linspace(lo - pad, hi + pad, n_bins + 1)
 
 
-def _plot_random_hist(ax, values, ref_values, label="Random configurations"):
+def _plot_random_hist(ax, values, ref_values, label="Random Configurations"):
     """Histogram with bin edges matched to the visible x-range (data + reference lines)."""
     if len(values) == 0:
         return
@@ -471,7 +471,6 @@ def _figure_legend_below(fig, axes, ncol=2):
     if not handles:
         return
 
-    fig.subplots_adjust(bottom=0.24, top=0.98, wspace=0.25)
     fig.legend(
         handles,
         labels,
@@ -482,6 +481,7 @@ def _figure_legend_below(fig, axes, ncol=2):
         shadow=True,
         framealpha=0.95,
     )
+    fig.tight_layout(rect=[0, 0.18, 1, 1])
 
 
 def plot_qoi_histogram(checkpoint_file, reg_file, goal_file, budget, device, compute_dtype, args):
@@ -553,7 +553,7 @@ def plot_qoi_histogram(checkpoint_file, reg_file, goal_file, budget, device, com
                 color=color_goal_opt,
                 linestyle="dashed",
                 linewidth=3,
-                label="Goal-oriented Optimal Configuration",
+                label="Goal-Oriented Optimal Configuration",
             )
         curr_ax.set_xlabel("Standard D-Optimal Objective")
         curr_ax.set_ylabel("Probability Density")
@@ -580,7 +580,7 @@ def plot_qoi_histogram(checkpoint_file, reg_file, goal_file, budget, device, com
                 color=color_goal_opt,
                 linestyle="dashed",
                 linewidth=3,
-                label="Goal-oriented Optimal Configuration",
+                label="Goal-Oriented Optimal Configuration",
             )
         if args.plot_mode == "both" and reg_opt_goal_obj is not None and not np.isinf(reg_opt_goal_obj):
             curr_ax.axvline(
@@ -614,10 +614,7 @@ def plot_qoi_histogram(checkpoint_file, reg_file, goal_file, budget, device, com
     else:
         plt.tight_layout()
     plot_path = f"oed_histogram_{args.plot_mode}.pdf"
-    if args.plot_mode == "both":
-        plt.savefig(plot_path, dpi=300, bbox_inches="tight", pad_inches=0.08)
-    else:
-        plt.savefig(plot_path, dpi=300)
+    plt.savefig(plot_path, dpi=300)
     print(f"Histogram saved to {plot_path}")
 
 
