@@ -70,11 +70,26 @@ def compute_goal_score(
         return torch.tensor(float("-inf"), device=L_temp.device, dtype=L_temp.dtype)
 
 
-def evaluate_config(config, h5_k, B_np, A_inv_np, Nt, r_sq, device, dtype, build_k_fn):
+def evaluate_config(
+    config,
+    h5_k,
+    B_np,
+    A_inv_np,
+    Nt,
+    r_sq,
+    device,
+    dtype,
+    build_k_fn,
+    a_inv=None,
+    identity_nq=None,
+):
     """
     Evaluate both D-optimal and goal-oriented objectives for a sensor configuration.
 
     build_k_fn(h5_dset, Nt, S_indices, device, r_sq, dtype) -> K_S tensor
+
+    a_inv and identity_nq may be pre-uploaded device tensors reused across calls;
+    when omitted they are built from A_inv_np on each call.
     """
     K_S = build_k_fn(h5_k, Nt, config, device, r_sq, dtype)
 
@@ -106,48 +121,91 @@ def evaluate_config(config, h5_k, B_np, A_inv_np, Nt, r_sq, device, dtype, build
             continue
 
     del K_S
-    if device.type == "cuda":
-        torch.cuda.empty_cache()
 
     if L_S is None:
         return -np.inf, -np.inf, bad_sensor_idx
 
     reg_obj = 2 * torch.sum(torch.log(torch.diag(L_S))).item()
 
+    if a_inv is None:
+        a_inv = torch.from_numpy(A_inv_np).to(device=device, dtype=dtype)
+    if identity_nq is None:
+        identity_nq = torch.eye(a_inv.shape[0], device=device, dtype=dtype)
+
+    H_S = get_h_submatrix(B_np, Nt, config, device, dtype)
+    H_S.mul_(r_sq)
+
+    Y = torch.linalg.solve_triangular(L_S, H_S, upper=False)
+    del H_S, L_S
+
+    M_core = torch.matmul(Y.T, Y)
+    del Y
+
+    M_inner = torch.addmm(identity_nq, a_inv, M_core, beta=1, alpha=-1)
+    del M_core
+
+    sign, logabsdet = torch.linalg.slogdet(M_inner)
+    if sign <= 0 or logabsdet > 0:
+        return -np.inf, -np.inf, None
+
+    goal_obj = -(sign * logabsdet).item()
+    return reg_obj, goal_obj, None
+
+
+def goal_score_from_factor(L_S, B_np, config, Nt, r_sq, a_inv, identity_nq, device, dtype):
+    """Evaluate the goal-oriented (QOI) objective for a fully-built config.
+
+    L_S is the Cholesky factor of the (already-SPD) full K_S for `config`, as produced
+    by the sequential random-config builder. a_inv and identity_nq are pre-uploaded
+    device tensors. Returns the goal objective, or -inf on failure.
+    """
     H_S = get_h_submatrix(B_np, Nt, config, device, dtype)
     H_S.mul_(r_sq)
 
     Y = torch.linalg.solve_triangular(L_S, H_S, upper=False)
     del H_S
-    if device.type == "cuda":
-        torch.cuda.empty_cache()
 
     M_core = torch.matmul(Y.T, Y)
-    del Y, L_S
-    if device.type == "cuda":
-        torch.cuda.empty_cache()
+    del Y
 
-    identity_nq = torch.eye(A_inv_np.shape[0], device=device, dtype=dtype)
-    A_inv = torch.from_numpy(A_inv_np).to(device=device, dtype=dtype)
-    M_inner = torch.addmm(identity_nq, A_inv, M_core, beta=1, alpha=-1)
-
-    del identity_nq, A_inv, M_core
-    if device.type == "cuda":
-        torch.cuda.empty_cache()
+    # For random, low-information configs det(M_inner) sits right at ~1, so
+    # single-precision round-off can spuriously trip the guard below to -inf.
+    # These matrices are only Nq x Nq, so evaluate the determinant in float64.
+    M_inner = torch.addmm(
+        identity_nq.double(), a_inv.double(), M_core.double(), beta=1, alpha=-1
+    )
+    del M_core
 
     sign, logabsdet = torch.linalg.slogdet(M_inner)
     if sign <= 0 or logabsdet > 0:
-        del M_inner
-        if device.type == "cuda":
-            torch.cuda.empty_cache()
-        return -np.inf, -np.inf, None
+        return -np.inf
+    return -(sign * logabsdet).item()
 
-    goal_obj = -(sign * logabsdet).item()
-    del M_inner
-    if device.type == "cuda":
-        torch.cuda.empty_cache()
 
-    return reg_obj, goal_obj, None
+def goal_score_from_k(K_S, B_np, config, Nt, r_sq, a_inv, identity_nq, device, dtype):
+    """Evaluate the goal-oriented (QOI) objective directly from K_S.
+
+    Uses a direct linear solve instead of a Cholesky factor, which is more robust
+    when K_S is only numerically SPD (e.g. uniform grid subsamples).
+    """
+    H_S = get_h_submatrix(B_np, Nt, config, device, dtype)
+    H_S.mul_(r_sq)
+
+    Y = torch.linalg.solve(K_S, H_S)
+    del H_S
+
+    M_core = torch.matmul(Y.T, Y)
+    del Y
+
+    M_inner = torch.addmm(
+        identity_nq.double(), a_inv.double(), M_core.double(), beta=1, alpha=-1
+    )
+    del M_core
+
+    sign, logabsdet = torch.linalg.slogdet(M_inner)
+    if sign <= 0 or logabsdet > 0:
+        return -np.inf
+    return -(sign * logabsdet).item()
 
 
 def allocate_qoi_candidate_buffers(max_size, nq_dim, dtype, device, num_buffers=2):

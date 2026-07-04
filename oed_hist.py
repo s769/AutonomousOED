@@ -9,7 +9,7 @@ from tqdm import tqdm
 import seaborn as sns
 
 from cuda_device import resolve_local_rank, resolve_torch_device
-from qoi_ops import evaluate_config
+from qoi_ops import evaluate_config, goal_score_from_factor
 
 # --- Standardized Styling ---
 sns.set_context("paper", font_scale=1.3)
@@ -46,12 +46,16 @@ def fill_column_buffer(h5_dset, Nt, S_indices, candidate_idx, buffer_tensor, dev
 
 
 def build_random_config_sequentially(
-    h5_dset, Nt, available_indices, budget, device, compute_dtype, r_sq, rng
+    h5_dset, Nt, available_indices, budget, device, compute_dtype, r_sq, rng,
+    return_factor=False,
 ):
     """
     Builds a purely random sensor configuration incrementally.
     Uses the Schur complement update to guarantee the matrix remains SPD.
     If a randomly selected sensor is highly collinear with the current set, it is rejected.
+
+    When return_factor is True, also returns the final Cholesky factor L_S of the full
+    K_S, enabling a single goal-oriented (QOI) objective evaluation for the config.
     """
     max_size = budget * Nt
     L_S_global = torch.zeros((max_size, max_size), device=device, dtype=compute_dtype)
@@ -127,8 +131,12 @@ def build_random_config_sequentially(
         if not found_valid_sensor:
             # We exhausted the entire remaining pool without finding an independent sensor
             # This is mathematically possible if budget is extremely close to Nd
+            if return_factor:
+                return None, None, None
             return None, None
 
+    if return_factor:
+        return S_indices, current_log_det, L_S_global
     return S_indices, current_log_det
 
 
@@ -319,8 +327,9 @@ def _add_sigma_brackets(ax, valid_samples, optimal_value, y_max):
     if sample_stdev <= 0:
         return
 
-    y_top = y_max * 1.25
-    line_y_mean = 0.45 * y_top
+    # Mean bracket stays just above the peak; tail bracket sits lower in the plot body.
+    line_y_mean = y_max * 1.03
+    line_y_max = y_max * 0.62
     n_sigma = (optimal_value - sample_mean) / sample_stdev
     sign = "+" if n_sigma >= 0 else ""
     ax.plot(
@@ -343,9 +352,9 @@ def _add_sigma_brackets(ax, valid_samples, optimal_value, y_max):
         fontweight="bold",
     )
     ax.annotate(
-        "to distribution mean",
+        "to mean",
         xy=(x_mid_mean, line_y_mean),
-        xytext=(0, -3),
+        xytext=(0, -4),
         textcoords="offset points",
         ha="center",
         va="top",
@@ -355,7 +364,6 @@ def _add_sigma_brackets(ax, valid_samples, optimal_value, y_max):
 
     sample_max = np.max(valid_samples)
     if sample_max != optimal_value:
-        line_y_max = 0.60 * y_top
         n_sigma_max = (optimal_value - sample_max) / sample_stdev
         sign_max = "+" if n_sigma_max >= 0 else ""
         ax.plot(
@@ -378,15 +386,93 @@ def _add_sigma_brackets(ax, valid_samples, optimal_value, y_max):
             fontweight="bold",
         )
         ax.annotate(
-            "to distribution tail",
+            "to tail",
             xy=(x_mid_max, line_y_max),
-            xytext=(0, -3),
+            xytext=(0, -4),
             textcoords="offset points",
             ha="center",
             va="top",
             fontsize=8,
             color="black",
         )
+
+
+HIST_BINS = 100
+
+
+def _hist_bin_edges(values, ref_values, n_bins=HIST_BINS):
+    """Bin edges spanning sample data and reference lines so bars fill the axis."""
+    finite_vals = values[np.isfinite(values)]
+    if len(finite_vals) == 0:
+        return n_bins
+
+    lo = float(np.min(finite_vals))
+    hi = float(np.max(finite_vals))
+    for ref in ref_values:
+        if ref is not None and np.isfinite(ref):
+            lo = min(lo, float(ref))
+            hi = max(hi, float(ref))
+
+    if lo == hi:
+        lo -= 0.5
+        hi += 0.5
+    pad = 0.02 * (hi - lo)
+    return np.linspace(lo - pad, hi + pad, n_bins + 1)
+
+
+def _plot_random_hist(ax, values, ref_values, label="Random Configurations"):
+    """Histogram with bin edges matched to the visible x-range (data + reference lines)."""
+    if len(values) == 0:
+        return
+    bins = _hist_bin_edges(values, ref_values)
+    ax.hist(
+        values,
+        bins=bins,
+        color="silver",
+        alpha=0.7,
+        edgecolor="black",
+        label=label,
+        density=True,
+    )
+
+
+def _place_plot_legend(ax, ncol=1):
+    """Place legend out of the way of sigma bracket annotations."""
+    ax.legend(
+        loc="upper left",
+        frameon=True,
+        shadow=True,
+        framealpha=0.95,
+        ncol=ncol,
+    )
+
+
+def _figure_legend_below(fig, axes, ncol=2):
+    """One shared legend below a row of axes, deduplicating repeated labels."""
+    handles, labels = [], []
+    seen = set()
+    for ax in axes:
+        ax_handles, ax_labels = ax.get_legend_handles_labels()
+        for handle, label in zip(ax_handles, ax_labels):
+            if label not in seen:
+                seen.add(label)
+                handles.append(handle)
+                labels.append(label)
+
+    if not handles:
+        return
+
+    fig.legend(
+        handles,
+        labels,
+        loc="lower center",
+        bbox_to_anchor=(0.5, 0.02),
+        ncol=min(ncol, len(handles)),
+        frameon=True,
+        shadow=True,
+        framealpha=0.95,
+    )
+    fig.tight_layout(rect=[0, 0.16, 1, 1])
 
 
 def plot_qoi_histogram(checkpoint_file, reg_file, goal_file, budget, device, compute_dtype, args):
@@ -418,7 +504,6 @@ def plot_qoi_histogram(checkpoint_file, reg_file, goal_file, budget, device, com
     goal_opt_goal_obj = metrics["goal_opt_goal_obj"]
 
     sns.set_palette("colorblind")
-    color_hist = "silver"
     color_standard_opt = sns.color_palette("colorblind")[0]
     color_goal_opt = sns.color_palette("colorblind")[2]
     color_uniform = sns.color_palette("colorblind")[1]
@@ -429,27 +514,21 @@ def plot_qoi_histogram(checkpoint_file, reg_file, goal_file, budget, device, com
     else:
         fig, ax = plt.subplots(1, 1, figsize=(5, 4), dpi=300)
 
-    legend_loc = "center right" if args.plot_mode == "both" else "best"
-
     if args.plot_mode in ["both", "standard"]:
         curr_ax = ax1 if args.plot_mode == "both" else ax
-        if len(valid_reg) > 0:
-            curr_ax.hist(
-                valid_reg,
-                bins=50,
-                color=color_hist,
-                alpha=0.7,
-                edgecolor="black",
-                label="Random Configurations",
-                density=True,
-            )
+        reg_refs = [
+            reg_opt_reg_obj,
+            args.uniform_value,
+            goal_opt_reg_obj if args.plot_mode == "both" else None,
+        ]
+        _plot_random_hist(curr_ax, valid_reg, reg_refs)
         if reg_opt_reg_obj is not None and not np.isinf(reg_opt_reg_obj):
             curr_ax.axvline(
                 reg_opt_reg_obj,
                 color=color_standard_opt,
                 linestyle="dashed",
                 linewidth=3,
-                label="D-Optimal Optimal",
+                label="Standard D-Optimal Configuration",
             )
         if args.uniform_value is not None:
             curr_ax.axvline(
@@ -465,37 +544,34 @@ def plot_qoi_histogram(checkpoint_file, reg_file, goal_file, budget, device, com
                 color=color_goal_opt,
                 linestyle="dashed",
                 linewidth=3,
-                label="QOI Optimal (cross)",
+                label="Goal-Oriented Optimal Configuration",
             )
-        curr_ax.set_xlabel("D-Optimal Objective Value")
+        curr_ax.set_xlabel("Standard D-Optimal Objective")
         curr_ax.set_ylabel("Probability Density")
         curr_ax.ticklabel_format(axis="y", style="sci", scilimits=(0, 0), useMathText=True)
         curr_ax.ticklabel_format(axis="x", style="sci", scilimits=(0, 0), useMathText=True)
-        curr_ax.legend(loc=legend_loc, frameon=True, shadow=True)
         y_max1 = curr_ax.get_ylim()[1]
         curr_ax.set_ylim(0, y_max1 * 1.25)
         _add_sigma_brackets(curr_ax, valid_reg, reg_opt_reg_obj, y_max1)
+        if args.plot_mode != "both":
+            _place_plot_legend(curr_ax)
         curr_ax.grid(True, alpha=0.3)
 
     if args.plot_mode in ["both", "goal"]:
         curr_ax = ax2 if args.plot_mode == "both" else ax
-        if len(valid_goal) > 0:
-            curr_ax.hist(
-                valid_goal,
-                bins=50,
-                color=color_hist,
-                alpha=0.7,
-                edgecolor="black",
-                label="Random Configurations",
-                density=True,
-            )
+        goal_refs = [
+            goal_opt_goal_obj,
+            reg_opt_goal_obj if args.plot_mode == "both" else None,
+            args.uniform_goal_value,
+        ]
+        _plot_random_hist(curr_ax, valid_goal, goal_refs)
         if goal_opt_goal_obj is not None and not np.isinf(goal_opt_goal_obj):
             curr_ax.axvline(
                 goal_opt_goal_obj,
                 color=color_goal_opt,
                 linestyle="dashed",
                 linewidth=3,
-                label="QOI Optimal",
+                label="Goal Optimal Configuration",
             )
         if args.plot_mode == "both" and reg_opt_goal_obj is not None and not np.isinf(reg_opt_goal_obj):
             curr_ax.axvline(
@@ -503,19 +579,31 @@ def plot_qoi_histogram(checkpoint_file, reg_file, goal_file, budget, device, com
                 color=color_standard_opt,
                 linestyle="dashed",
                 linewidth=3,
-                label="D-Optimal Optimal (cross)",
+                label="Standard Optimal Configuration",
             )
-        curr_ax.set_xlabel("Goal-Oriented Objective Value")
+        if args.uniform_goal_value is not None:
+            curr_ax.axvline(
+                args.uniform_goal_value,
+                color=color_uniform,
+                linestyle="dashed",
+                linewidth=3,
+                label="Uniform Configuration",
+            )
+        curr_ax.set_xlabel("Goal-Oriented Objective")
         curr_ax.set_ylabel("Probability Density")
         curr_ax.ticklabel_format(axis="y", style="sci", scilimits=(0, 0), useMathText=True)
         curr_ax.ticklabel_format(axis="x", style="sci", scilimits=(0, 0), useMathText=True)
-        curr_ax.legend(loc=legend_loc, frameon=True, shadow=True)
         y_max2 = curr_ax.get_ylim()[1]
         curr_ax.set_ylim(0, y_max2 * 1.25)
         _add_sigma_brackets(curr_ax, valid_goal, goal_opt_goal_obj, y_max2)
+        if args.plot_mode != "both":
+            _place_plot_legend(curr_ax)
         curr_ax.grid(True, alpha=0.3)
 
-    plt.tight_layout()
+    if args.plot_mode == "both":
+        _figure_legend_below(fig, [ax1, ax2])
+    else:
+        plt.tight_layout()
     plot_path = f"oed_histogram_{args.plot_mode}.pdf"
     plt.savefig(plot_path, dpi=300)
     print(f"Histogram saved to {plot_path}")
@@ -535,23 +623,17 @@ def plot_histogram(checkpoint_file, optimal_value, uniform_value, budget, args):
     valid_reg = rand_data[~np.isinf(rand_data)]
 
     sns.set_palette("colorblind")
-    color_hist = "silver"
     color_opt = sns.color_palette("colorblind")[0]
     color_uniform = sns.color_palette("colorblind")[1]
 
     fig, ax = plt.subplots(figsize=(5, 4), dpi=300)
 
-    if len(valid_reg) > 0:
-        ax.hist(
-            valid_reg,
-            bins=50,
-            color=color_hist,
-            alpha=0.7,
-            edgecolor="black",
-            label="Random Configurations",
-            density=True,
-        )
-        
+    _plot_random_hist(
+        ax,
+        valid_reg,
+        [optimal_value, uniform_value],
+    )
+
     if optimal_value is not None:
         ax.axvline(
             optimal_value,
@@ -572,11 +654,11 @@ def plot_histogram(checkpoint_file, optimal_value, uniform_value, budget, args):
     ax.set_ylabel("Probability Density")
     ax.ticklabel_format(axis="y", style="sci", scilimits=(0, 0), useMathText=True)
     ax.ticklabel_format(axis="x", style="sci", scilimits=(0, 0), useMathText=True)
-    ax.legend(loc="best", frameon=True, shadow=True)
 
     y_max = ax.get_ylim()[1]
     ax.set_ylim(0, y_max * 1.25)
     _add_sigma_brackets(ax, valid_reg, optimal_value, y_max)
+    _place_plot_legend(ax)
     ax.grid(True, alpha=0.3)
 
     plt.tight_layout()
@@ -602,6 +684,7 @@ def main():
     parser.add_argument("--plot_only", action="store_true", help="Skip computation, just plot existing checkpoint file.")
     parser.add_argument("--no_plot", action="store_true", help="Skip plotting at the end.")
     parser.add_argument("--uniform_value", type=float, required=False, help="Uniform grid value of the D-optimal objective.")
+    parser.add_argument("--uniform_goal_value", type=float, required=False, help="Uniform grid value of the goal-oriented (QOI) objective.")
     parser.add_argument(
         "--objective",
         type=str,
@@ -685,8 +768,7 @@ def main():
         
     available_indices = comm.bcast(available_indices, root=0)
 
-    # Determine how many workloads each MPI worker needs to process
-    local_samples_needed = 0
+    # Determine how many configurations still need to be generated in total.
     checkpoint_merger = None
     if rank == 0:
         checkpoint_merger = RankCheckpointMerger(args.checkpoint_file, size)
@@ -704,13 +786,12 @@ def main():
 
         samples_needed = max(0, args.total_samples - existing_samples)
         print(f"Generating {samples_needed} new configurations (Budget = {args.budget})...")
-
-        # Distribute the exact number of configurations to build to each rank
-        chunks = [samples_needed // size + (1 if i < samples_needed % size else 0) for i in range(size)]
     else:
-        chunks = None
+        samples_needed = None
 
-    local_samples_needed = comm.scatter(chunks, root=0)
+    # All ranks need the global target for dynamic work-stealing.
+    samples_needed = comm.bcast(samples_needed, root=0)
+
     local_results = []
     local_cornered_retries = 0
 
@@ -719,7 +800,9 @@ def main():
 
     B_np = None
     A_inv_np = None
-    if args.objective == "qoi" and local_samples_needed > 0:
+    A_inv_dev = None
+    identity_nq_dev = None
+    if args.objective == "qoi" and samples_needed > 0:
         if rank == 0:
             print("Pre-loading B and A_inv to CPU RAM...")
         with h5py.File(args.h5_store_A_inv, mode="r", rdcc_nbytes=0) as h5_a:
@@ -729,10 +812,45 @@ def main():
             dset_b = "B" if "B" in h5_b else list(h5_b.keys())[0]
             B_np = h5_b[dset_b][:]
 
-    iterator = tqdm(range(local_samples_needed), desc=f"Rank {rank} Computing") if rank == 0 else range(local_samples_needed)
+        # Upload the constant QOI operators to the GPU once, reused across samples.
+        A_inv_dev = torch.from_numpy(A_inv_np).to(device=device, dtype=compute_dtype)
+        identity_nq_dev = torch.eye(
+            A_inv_np.shape[0], device=device, dtype=compute_dtype
+        )
+
+    # Shared atomic work counter (physically resident on rank 0). Each rank claims
+    # one sample at a time by atomically decrementing it, so ranks that finish
+    # early keep pulling remaining work instead of idling at the final gather.
+    int64_size = np.dtype(np.int64).itemsize
+    if rank == 0:
+        counter_mem = np.array([samples_needed], dtype=np.int64)
+        work_win = MPI.Win.Create(counter_mem, disp_unit=int64_size, comm=comm)
+    else:
+        work_win = MPI.Win.Create(None, disp_unit=int64_size, comm=comm)
+
+    _decrement = np.array([-1], dtype=np.int64)
+    _probe = np.array([0], dtype=np.int64)
+    _old = np.empty(1, dtype=np.int64)
+
+    def claim_work():
+        """Atomically claim one sample; True if one was still available."""
+        work_win.Lock(0)
+        work_win.Fetch_and_op(_decrement, _old, 0, 0, MPI.SUM)
+        work_win.Unlock(0)
+        return _old[0] > 0
+
+    def remaining_work():
+        """Atomic read of the shared counter (clamped at 0)."""
+        work_win.Lock(0)
+        work_win.Fetch_and_op(_probe, _old, 0, 0, MPI.SUM)
+        work_win.Unlock(0)
+        return max(0, int(_old[0]))
+
+    pbar = tqdm(total=samples_needed, desc="Computing (global)") if rank == 0 else None
 
     try:
-        for _ in iterator:
+        # Work-stealing loop: keep claiming samples until the shared counter drains.
+        while claim_work():
             if args.objective == "doptimal":
                 while True:
                     config, reg_obj = build_random_config_sequentially(
@@ -742,59 +860,68 @@ def main():
                     if config is not None and not np.isinf(reg_obj):
                         local_results.append(reg_obj)
                         _append_checkpoint_line(rank_checkpoint, reg_obj)
-                        if rank == 0:
-                            checkpoint_merger.merge_new()
                         break
                     local_cornered_retries += 1
                     if rank == 0:
                         print(f"[Retry] Rank {rank}: Cornered! Restarting configuration buildup...")
             else:
                 while True:
-                    config = worker_rng.choice(
-                        available_indices, args.budget, replace=False
-                    ).tolist()
-                    reg_obj, goal_obj, bad_idx = evaluate_config(
-                        config,
+                    # Build the random config exactly like the D-optimal path (cheap
+                    # per-sensor rejection), then evaluate the QOI objective once.
+                    config, reg_obj, L_S_full = build_random_config_sequentially(
                         h5_k,
-                        B_np,
-                        A_inv_np,
                         Nt,
-                        args.r_sq,
+                        available_indices,
+                        args.budget,
                         device,
                         compute_dtype,
-                        build_k_submatrix_from_h5,
+                        args.r_sq,
+                        worker_rng,
+                        return_factor=True,
                     )
 
-                    while np.isinf(reg_obj):
+                    if config is None or np.isinf(reg_obj):
                         local_cornered_retries += 1
-                        if bad_idx is not None and 0 <= bad_idx < len(config):
-                            old_sensor = config[bad_idx]
-                            replacement_pool = list(set(available_indices) - set(config))
-                            config[bad_idx] = worker_rng.choice(replacement_pool)
-                        else:
-                            config = worker_rng.choice(
-                                available_indices, args.budget, replace=False
-                            ).tolist()
-                        reg_obj, goal_obj, bad_idx = evaluate_config(
-                            config,
-                            h5_k,
-                            B_np,
-                            A_inv_np,
-                            Nt,
-                            args.r_sq,
-                            device,
-                            compute_dtype,
-                            build_k_submatrix_from_h5,
-                        )
+                        if rank == 0:
+                            print(f"[Retry] Rank {rank}: Cornered! Restarting configuration buildup...")
+                        continue
+
+                    goal_obj = goal_score_from_factor(
+                        L_S_full,
+                        B_np,
+                        config,
+                        Nt,
+                        args.r_sq,
+                        A_inv_dev,
+                        identity_nq_dev,
+                        device,
+                        compute_dtype,
+                    )
+
+                    # Discard configs whose QOI objective is non-finite (-inf/nan);
+                    # resample a fresh configuration instead of recording it.
+                    if not np.isfinite(goal_obj):
+                        local_cornered_retries += 1
+                        if rank == 0:
+                            print(f"[Retry] Rank {rank}: Non-finite QOI objective ({goal_obj}); resampling configuration...")
+                        continue
 
                     local_results.append([reg_obj, goal_obj])
                     _append_checkpoint_line(rank_checkpoint, [reg_obj, goal_obj])
-                    if rank == 0:
-                        checkpoint_merger.merge_new()
                     break
+
+            # Rank 0 keeps the master checkpoint current and reports global progress.
+            if rank == 0:
+                checkpoint_merger.merge_new()
+                pbar.n = min(samples_needed - remaining_work(), samples_needed)
+                pbar.refresh()
+
+        if rank == 0 and pbar is not None:
+            pbar.close()
 
         all_results = comm.gather(local_results, root=0)
         total_retries = comm.reduce(local_cornered_retries, op=MPI.SUM, root=0)
+        work_win.Free()
 
         if rank == 0:
             checkpoint_merger.merge_new()
