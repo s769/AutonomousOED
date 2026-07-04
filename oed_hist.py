@@ -466,13 +466,13 @@ def _figure_legend_below(fig, axes, ncol=2):
         handles,
         labels,
         loc="lower center",
-        bbox_to_anchor=(0.5, 0.02),
+        bbox_to_anchor=(0.5, -0.03),
         ncol=min(ncol, len(handles)),
         frameon=True,
         shadow=True,
         framealpha=0.95,
     )
-    fig.tight_layout(rect=[0, 0.16, 1, 1])
+    fig.tight_layout(rect=[0, 0.18, 1, 1])
 
 
 def plot_qoi_histogram(checkpoint_file, reg_file, goal_file, budget, device, compute_dtype, args):
