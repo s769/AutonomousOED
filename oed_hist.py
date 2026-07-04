@@ -399,6 +399,14 @@ def _add_sigma_brackets(ax, valid_samples, optimal_value, y_max):
 
 HIST_BINS = 100
 
+# Canonical dual-panel QOI histogram legend (order preserved).
+QOI_LEGEND_LABELS = (
+    "Random configurations",
+    "Standard D-Optimal Configuration",
+    "Uniform Configuration",
+    "Goal-oriented Optimal Configuration",
+)
+
 
 def _hist_bin_edges(values, ref_values, n_bins=HIST_BINS):
     """Bin edges spanning sample data and reference lines so bars fill the axis."""
@@ -420,7 +428,7 @@ def _hist_bin_edges(values, ref_values, n_bins=HIST_BINS):
     return np.linspace(lo - pad, hi + pad, n_bins + 1)
 
 
-def _plot_random_hist(ax, values, ref_values, label="Random Configurations"):
+def _plot_random_hist(ax, values, ref_values, label="Random configurations"):
     """Histogram with bin edges matched to the visible x-range (data + reference lines)."""
     if len(values) == 0:
         return
@@ -448,31 +456,32 @@ def _place_plot_legend(ax, ncol=1):
 
 
 def _figure_legend_below(fig, axes, ncol=2):
-    """One shared legend below a row of axes, deduplicating repeated labels."""
-    handles, labels = [], []
-    seen = set()
+    """One shared 2x2 legend below a row of axes, using canonical QOI labels only."""
+    label_to_handle = {}
     for ax in axes:
-        ax_handles, ax_labels = ax.get_legend_handles_labels()
-        for handle, label in zip(ax_handles, ax_labels):
-            if label not in seen:
-                seen.add(label)
-                handles.append(handle)
-                labels.append(label)
+        for handle, label in zip(*ax.get_legend_handles_labels()):
+            label_to_handle.setdefault(label, handle)
+
+    handles, labels = [], []
+    for label in QOI_LEGEND_LABELS:
+        if label in label_to_handle:
+            handles.append(label_to_handle[label])
+            labels.append(label)
 
     if not handles:
         return
 
+    fig.subplots_adjust(bottom=0.24, top=0.98, wspace=0.25)
     fig.legend(
         handles,
         labels,
         loc="lower center",
-        bbox_to_anchor=(0.5, -0.03),
-        ncol=min(ncol, len(handles)),
+        bbox_to_anchor=(0.5, 0.02),
+        ncol=ncol,
         frameon=True,
         shadow=True,
         framealpha=0.95,
     )
-    fig.tight_layout(rect=[0, 0.18, 1, 1])
 
 
 def plot_qoi_histogram(checkpoint_file, reg_file, goal_file, budget, device, compute_dtype, args):
@@ -544,7 +553,7 @@ def plot_qoi_histogram(checkpoint_file, reg_file, goal_file, budget, device, com
                 color=color_goal_opt,
                 linestyle="dashed",
                 linewidth=3,
-                label="Goal-Oriented Optimal Configuration",
+                label="Goal-oriented Optimal Configuration",
             )
         curr_ax.set_xlabel("Standard D-Optimal Objective")
         curr_ax.set_ylabel("Probability Density")
@@ -571,7 +580,7 @@ def plot_qoi_histogram(checkpoint_file, reg_file, goal_file, budget, device, com
                 color=color_goal_opt,
                 linestyle="dashed",
                 linewidth=3,
-                label="Goal Optimal Configuration",
+                label="Goal-oriented Optimal Configuration",
             )
         if args.plot_mode == "both" and reg_opt_goal_obj is not None and not np.isinf(reg_opt_goal_obj):
             curr_ax.axvline(
@@ -579,7 +588,7 @@ def plot_qoi_histogram(checkpoint_file, reg_file, goal_file, budget, device, com
                 color=color_standard_opt,
                 linestyle="dashed",
                 linewidth=3,
-                label="Standard Optimal Configuration",
+                label="Standard D-Optimal Configuration",
             )
         if args.uniform_goal_value is not None:
             curr_ax.axvline(
@@ -605,7 +614,10 @@ def plot_qoi_histogram(checkpoint_file, reg_file, goal_file, budget, device, com
     else:
         plt.tight_layout()
     plot_path = f"oed_histogram_{args.plot_mode}.pdf"
-    plt.savefig(plot_path, dpi=300)
+    if args.plot_mode == "both":
+        plt.savefig(plot_path, dpi=300, bbox_inches="tight", pad_inches=0.08)
+    else:
+        plt.savefig(plot_path, dpi=300)
     print(f"Histogram saved to {plot_path}")
 
 
