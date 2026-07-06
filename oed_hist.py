@@ -318,7 +318,7 @@ def resolve_optimal_metrics(
 
 
 def _add_sigma_brackets(ax, valid_samples, optimal_value, y_max):
-    """Add mean/tail sigma bracket annotations for an optimal reference line."""
+    """Add mean/max sigma bracket annotations for an optimal reference line."""
     if optimal_value is None or len(valid_samples) < 2:
         return
 
@@ -327,7 +327,7 @@ def _add_sigma_brackets(ax, valid_samples, optimal_value, y_max):
     if sample_stdev <= 0:
         return
 
-    # Mean bracket stays just above the peak; tail bracket sits lower in the plot body.
+    # Mean bracket stays just above the peak; max bracket sits lower in the plot body.
     line_y_mean = y_max * 1.03
     line_y_max = y_max * 0.62
     n_sigma = (optimal_value - sample_mean) / sample_stdev
@@ -338,6 +338,14 @@ def _add_sigma_brackets(ax, valid_samples, optimal_value, y_max):
         color="black",
         linestyle=":",
         linewidth=1.5,
+        zorder=5,
+    )
+    ax.plot(
+        [optimal_value, optimal_value],
+        [0, line_y_mean],
+        color="black",
+        linestyle="-",
+        linewidth=1.0,
         zorder=5,
     )
     x_mid_mean = 0.5 * (sample_mean + optimal_value)
@@ -374,6 +382,14 @@ def _add_sigma_brackets(ax, valid_samples, optimal_value, y_max):
             linewidth=1.5,
             zorder=5,
         )
+        ax.plot(
+            [optimal_value, optimal_value],
+            [0, line_y_max],
+            color="black",
+            linestyle="-",
+            linewidth=1.0,
+            zorder=5,
+        )
         x_mid_max = 0.5 * (sample_max + optimal_value)
         ax.text(
             x_mid_max,
@@ -386,7 +402,7 @@ def _add_sigma_brackets(ax, valid_samples, optimal_value, y_max):
             fontweight="bold",
         )
         ax.annotate(
-            "to tail",
+            "to max",
             xy=(x_mid_max, line_y_max),
             xytext=(0, -4),
             textcoords="offset points",
