@@ -341,9 +341,9 @@ def _add_sigma_brackets(ax, valid_samples, optimal_value, y_max):
         zorder=5,
     )
     ax.plot(
-        [optimal_value, optimal_value],
+        [sample_mean, sample_mean],
         [0, line_y_mean],
-        color="black",
+        color="#C0392B",
         linestyle="-",
         linewidth=1.0,
         zorder=5,
@@ -383,9 +383,9 @@ def _add_sigma_brackets(ax, valid_samples, optimal_value, y_max):
             zorder=5,
         )
         ax.plot(
-            [optimal_value, optimal_value],
+            [sample_max, sample_max],
             [0, line_y_max],
-            color="black",
+            color="#C0392B",
             linestyle="-",
             linewidth=1.0,
             zorder=5,
