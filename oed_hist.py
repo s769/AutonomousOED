@@ -9,7 +9,7 @@ from tqdm import tqdm
 import seaborn as sns
 
 from cuda_device import resolve_local_rank, resolve_torch_device
-from qoi_ops import evaluate_config, goal_score_from_factor
+from qoi_ops import evaluate_config, make_fp64_slogdet_scratch
 
 # --- Standardized Styling ---
 sns.set_context("paper", font_scale=1.3)
@@ -17,6 +17,10 @@ sns.set_style("whitegrid")
 plt.rcParams["font.weight"] = "bold"
 plt.rcParams["axes.labelweight"] = "bold"
 plt.rcParams["axes.titleweight"] = "bold"
+
+# Embed TrueType (Type 42) instead of Type 3 bitmap fonts for publisher PDFs.
+plt.rcParams["pdf.fonttype"] = 42
+plt.rcParams["ps.fonttype"] = 42
 
 
 # --- Helper Functions ---
@@ -327,9 +331,9 @@ def _add_sigma_brackets(ax, valid_samples, optimal_value, y_max):
     if sample_stdev <= 0:
         return
 
-    # Mean bracket stays just above the peak; max bracket sits lower in the plot body.
-    line_y_mean = y_max * 1.03
-    line_y_max = y_max * 0.62
+    # Keep both brackets below the upper-left legend (ylim is 1.25 * y_max).
+    line_y_mean = y_max * 0.50
+    line_y_max = y_max * 0.26
     n_sigma = (optimal_value - sample_mean) / sample_stdev
     sign = "+" if n_sigma >= 0 else ""
     ax.plot(
@@ -827,6 +831,7 @@ def main():
     A_inv_np = None
     A_inv_dev = None
     identity_nq_dev = None
+    fp64_scratch = None
     if args.objective == "qoi" and samples_needed > 0:
         if rank == 0:
             print("Pre-loading B and A_inv to CPU RAM...")
@@ -842,6 +847,7 @@ def main():
         identity_nq_dev = torch.eye(
             A_inv_np.shape[0], device=device, dtype=compute_dtype
         )
+        fp64_scratch = make_fp64_slogdet_scratch(A_inv_dev, device=device)
 
     # Shared atomic work counter (physically resident on rank 0). Each rank claims
     # one sample at a time by atomically decrementing it, so ranks that finish
@@ -876,64 +882,58 @@ def main():
     try:
         # Work-stealing loop: keep claiming samples until the shared counter drains.
         while claim_work():
-            if args.objective == "doptimal":
-                while True:
-                    config, reg_obj = build_random_config_sequentially(
-                        h5_k, Nt, available_indices, args.budget, device, compute_dtype, args.r_sq, worker_rng
-                    )
+            # Direct random configs + one Cholesky (matrix is healthy; no
+            # sensor-by-sensor SPD repair needed).
+            while True:
+                config = worker_rng.choice(
+                    available_indices, size=args.budget, replace=False
+                ).tolist()
 
-                    if config is not None and not np.isinf(reg_obj):
-                        local_results.append(reg_obj)
-                        _append_checkpoint_line(rank_checkpoint, reg_obj)
-                        break
+                if args.objective == "doptimal":
+                    K_S = build_k_submatrix_from_h5(
+                        h5_k, Nt, config, device, args.r_sq, compute_dtype
+                    )
+                    try:
+                        L = torch.linalg.cholesky(K_S)
+                        reg_obj = 2.0 * torch.sum(torch.log(torch.diag(L))).item()
+                        del L, K_S
+                    except torch.linalg.LinAlgError:
+                        del K_S
+                        local_cornered_retries += 1
+                        continue
+
+                    if not np.isfinite(reg_obj):
+                        local_cornered_retries += 1
+                        continue
+                    local_results.append(reg_obj)
+                    _append_checkpoint_line(rank_checkpoint, reg_obj)
+                    break
+
+                reg_obj, goal_obj, _bad = evaluate_config(
+                    config,
+                    h5_k,
+                    B_np,
+                    A_inv_np,
+                    Nt,
+                    args.r_sq,
+                    device,
+                    compute_dtype,
+                    build_k_submatrix_from_h5,
+                    a_inv=A_inv_dev,
+                    identity_nq=identity_nq_dev,
+                    fp64_scratch=fp64_scratch,
+                )
+                if not (np.isfinite(reg_obj) and np.isfinite(goal_obj)):
                     local_cornered_retries += 1
                     if rank == 0:
-                        print(f"[Retry] Rank {rank}: Cornered! Restarting configuration buildup...")
-            else:
-                while True:
-                    # Build the random config exactly like the D-optimal path (cheap
-                    # per-sensor rejection), then evaluate the QOI objective once.
-                    config, reg_obj, L_S_full = build_random_config_sequentially(
-                        h5_k,
-                        Nt,
-                        available_indices,
-                        args.budget,
-                        device,
-                        compute_dtype,
-                        args.r_sq,
-                        worker_rng,
-                        return_factor=True,
-                    )
-
-                    if config is None or np.isinf(reg_obj):
-                        local_cornered_retries += 1
-                        if rank == 0:
-                            print(f"[Retry] Rank {rank}: Cornered! Restarting configuration buildup...")
-                        continue
-
-                    goal_obj = goal_score_from_factor(
-                        L_S_full,
-                        B_np,
-                        config,
-                        Nt,
-                        args.r_sq,
-                        A_inv_dev,
-                        identity_nq_dev,
-                        device,
-                        compute_dtype,
-                    )
-
-                    # Discard configs whose QOI objective is non-finite (-inf/nan);
-                    # resample a fresh configuration instead of recording it.
-                    if not np.isfinite(goal_obj):
-                        local_cornered_retries += 1
-                        if rank == 0:
-                            print(f"[Retry] Rank {rank}: Non-finite QOI objective ({goal_obj}); resampling configuration...")
-                        continue
-
-                    local_results.append([reg_obj, goal_obj])
-                    _append_checkpoint_line(rank_checkpoint, [reg_obj, goal_obj])
-                    break
+                        print(
+                            f"[Retry] Rank {rank}: Non-finite objective "
+                            f"(reg={reg_obj}, goal={goal_obj}); resampling..."
+                        )
+                    continue
+                local_results.append([reg_obj, goal_obj])
+                _append_checkpoint_line(rank_checkpoint, [reg_obj, goal_obj])
+                break
 
             # Rank 0 keeps the master checkpoint current and reports global progress.
             if rank == 0:

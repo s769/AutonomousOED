@@ -15,11 +15,6 @@ from tqdm import tqdm
 from cuda_device import resolve_torch_device
 from h5_batch_io import build_si_read_plan, load_ii_block, load_si_column_blocks
 from pipelined_loader import PipelinedLoader
-from qoi_ops import (
-    allocate_qoi_candidate_buffers,
-    fill_h_submatrix_pinned,
-    score_goal_from_schur_buffers,
-)
 
 
 @dataclass
@@ -55,18 +50,19 @@ class TimelineTracer:
             json.dump(payload, f, indent=2)
 
 
-def _setup_pipeline(
-    h5_path,
-    Nt,
-    k,
-    max_evals,
-    r_sq,
-    precision,
-    device=None,
-    objective="doptimal",
-    h5_store_a_inv=None,
-    h5_store_b=None,
-):
+def export_breakdown(path: str, candidate: int, io_ms: dict, gpu_ms: dict, **meta: Any) -> None:
+    payload = {
+        "format": "candidate_breakdown_v1",
+        "candidate": candidate,
+        "io_ms": io_ms,
+        "gpu_ms": gpu_ms,
+        **meta,
+    }
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2)
+
+
+def _setup_pipeline(h5_path, Nt, k, max_evals, r_sq, precision, device=None):
     if device is None:
         device = resolve_torch_device()
     if device.type != "cuda":
@@ -140,26 +136,6 @@ def _setup_pipeline(
     candidate_sequence = np.random.choice(valid_pool, size=max_evals, replace=False)
     bytes_per_candidate = (k * Nt * Nt + Nt * Nt) * h5_element_size
 
-    b_np = None
-    a_inv = None
-    identity_nq = None
-    qoi_bufs = None
-    if objective == "qoi":
-        if not h5_store_a_inv or not h5_store_b:
-            raise ValueError("QOI profiling requires --h5_store_A_inv and --h5_store_B")
-        with h5py.File(h5_store_a_inv, mode="r", rdcc_nbytes=0) as h5_a:
-            dset_a = "A_inv" if "A_inv" in h5_a else list(h5_a.keys())[0]
-            a_inv_np = h5_a[dset_a][:]
-        with h5py.File(h5_store_b, mode="r", rdcc_nbytes=0) as h5_b:
-            dset_b = "B" if "B" in h5_b else list(h5_b.keys())[0]
-            b_np = h5_b[dset_b][:]
-        nq_dim = a_inv_np.shape[0]
-        a_inv = torch.from_numpy(a_inv_np).to(device=device, dtype=compute_dtype)
-        identity_nq = torch.eye(nq_dim, device=device, dtype=compute_dtype)
-        qoi_bufs = allocate_qoi_candidate_buffers(
-            (k + 1) * Nt, nq_dim, compute_dtype, device, num_buffers=2
-        )
-
     return {
         "device": device,
         "h5_file": h5_file,
@@ -182,78 +158,124 @@ def _setup_pipeline(
         "Nt": Nt,
         "bytes_per_candidate": bytes_per_candidate,
         "r_sq": r_sq,
-        "objective": objective,
-        "mock_S_indices": mock_S_indices,
-        "b_np": b_np,
-        "a_inv": a_inv,
-        "identity_nq": identity_nq,
-        "qoi_bufs": qoi_bufs,
     }
 
 
-def _dispatch_gpu(ctx, curr_b, candidate_idx=None):
+def _dispatch_gpu(ctx, curr_b, segment_events=None):
     needs_cast = ctx["needs_cast"]
     r_sq = ctx["r_sq"]
+    stream = ctx["streams"][curr_b]
 
-    with torch.cuda.stream(ctx["streams"][curr_b]):
+    def _mark():
+        if segment_events is None:
+            return
+        event = torch.cuda.Event(enable_timing=True)
+        event.record(stream)
+        segment_events.append(event)
+
+    with torch.cuda.stream(stream):
+        _mark()
         ctx["K_Si_gpu_raw"][curr_b].copy_(ctx["pinned_Si"][curr_b], non_blocking=True)
+        _mark()
         ctx["K_ii_gpu_raw"][curr_b].copy_(ctx["pinned_ii"][curr_b], non_blocking=True)
+        _mark()
 
         if needs_cast:
             ctx["K_Si_gpu_math"][curr_b].copy_(
                 ctx["K_Si_gpu_raw"][curr_b], non_blocking=True
             )
+            _mark()
             ctx["K_ii_gpu_math"][curr_b].copy_(
                 ctx["K_ii_gpu_raw"][curr_b], non_blocking=True
             )
+            _mark()
 
         ctx["K_Si_gpu_math"][curr_b].mul_(r_sq)
+        _mark()
         torch.linalg.solve_triangular(
             ctx["L_S"],
             ctx["K_Si_gpu_math"][curr_b],
             upper=False,
             out=ctx["K_Si_gpu_math"][curr_b],
         )
+        _mark()
 
         ctx["K_ii_gpu_math"][curr_b].mul_(r_sq).diagonal().add_(1.0)
+        _mark()
         ctx["K_ii_gpu_math"][curr_b].addmm_(
             ctx["K_Si_gpu_math"][curr_b].T,
             ctx["K_Si_gpu_math"][curr_b],
             alpha=-1.0,
             beta=1.0,
         )
+        _mark()
 
         torch.linalg.cholesky_ex(
             ctx["K_ii_gpu_math"][curr_b],
             check_errors=False,
             out=(ctx["K_ii_gpu_math"][curr_b], ctx["dummy_info"][curr_b]),
         )
+        _mark()
 
-        if ctx["objective"] == "qoi" and candidate_idx is not None:
-            fill_h_submatrix_pinned(
-                ctx["b_np"],
-                ctx["Nt"],
-                ctx["mock_S_indices"].tolist(),
-                candidate_idx,
-                ctx["qoi_bufs"]["pinned_H"][curr_b].numpy(),
-            )
-            _ = score_goal_from_schur_buffers(
-                curr_b,
-                ctx["qoi_bufs"],
-                ctx["L_S"],
-                ctx["K_Si_gpu_math"][curr_b],
-                ctx["K_ii_gpu_math"][curr_b],
-                ctx["b_np"],
-                ctx["mock_S_indices"].tolist(),
-                candidate_idx,
-                ctx["a_inv"],
-                ctx["identity_nq"],
-                r_sq,
-                len(ctx["mock_S_indices"]),
-                ctx["Nt"],
-            )
+        ctx["gpu_done_events"][curr_b].record(stream)
 
-        ctx["gpu_done_events"][curr_b].record(ctx["streams"][curr_b])
+
+def _gpu_segment_names(needs_cast):
+    names = ["h2d_si", "h2d_ii"]
+    if needs_cast:
+        names += ["cast_si", "cast_ii"]
+    names += ["scale_si", "trsm", "scale_ii_diag", "schur_gemm", "chol"]
+    return names
+
+
+def _record_gpu_segments(tracer, wall_start, markers, names, candidate, buffer):
+    if len(markers) < 2 or len(names) != len(markers) - 1:
+        return
+
+    offset_ms = 0.0
+    for idx, seg_name in enumerate(names):
+        seg_ms = markers[idx].elapsed_time(markers[idx + 1])
+        if seg_ms <= 0:
+            continue
+        tracer.record(
+            "gpu",
+            seg_name,
+            wall_start + offset_ms / 1000.0,
+            wall_start + (offset_ms + seg_ms) / 1000.0,
+            candidate=candidate,
+            buffer=buffer,
+        )
+        offset_ms += seg_ms
+
+
+def _load_candidate_io(ctx, c_idx, buf_idx, record=None):
+    """Load one candidate into pinned buffers; optionally record per-phase times (ms)."""
+    col_start = ctx["candidate_sequence"][c_idx] * ctx["Nt"]
+    col_end = col_start + ctx["Nt"]
+    np_Si_pinned_view = ctx["pinned_Si"][buf_idx].numpy()
+    np_ii_pinned_view = ctx["pinned_ii"][buf_idx].numpy()
+
+    t_si0 = time.perf_counter()
+    load_si_column_blocks(
+        ctx["h5_dset"],
+        col_start,
+        col_end,
+        ctx["Nt"],
+        np_Si_pinned_view,
+        ctx["si_read_plan"],
+        slab_view=ctx["si_slab_np"],
+    )
+    t_si1 = time.perf_counter()
+
+    t_ii0 = time.perf_counter()
+    load_ii_block(ctx["h5_dset"], col_start, col_end, np_ii_pinned_view)
+    t_ii1 = time.perf_counter()
+
+    if record is not None:
+        record["hdf5_read_si"] = (t_si1 - t_si0) * 1000.0
+        record["hdf5_read_ii"] = (t_ii1 - t_ii0) * 1000.0
+
+    return t_ii1 - t_si0
 
 
 def _print_io_summary(total_bytes_read, loader, trace_file, extra_lines=None):
@@ -274,6 +296,133 @@ def _print_io_summary(total_bytes_read, loader, trace_file, extra_lines=None):
     print("=" * 40 + "\n")
 
 
+def _record_gpu_ms(markers, names):
+    gpu_ms = {}
+    if len(markers) < 2 or len(names) != len(markers) - 1:
+        return gpu_ms
+    for idx, seg_name in enumerate(names):
+        seg_ms = markers[idx].elapsed_time(markers[idx + 1])
+        if seg_ms > 0:
+            gpu_ms[seg_name] = seg_ms
+    return gpu_ms
+
+
+def run_breakdown(
+    h5_path,
+    Nt,
+    k,
+    max_evals,
+    r_sq,
+    precision,
+    breakdown_file,
+    breakdown_candidate,
+):
+    if breakdown_candidate < 0 or breakdown_candidate >= max_evals:
+        raise ValueError(
+            f"--breakdown_candidate must be in [0, {max_evals - 1}], "
+            f"got {breakdown_candidate}"
+        )
+
+    ctx = _setup_pipeline(h5_path, Nt, k, max_evals, r_sq, precision)
+    io_ms: dict[str, float] = {}
+    gpu_ms: dict[str, float] = {}
+    segment_names = _gpu_segment_names(ctx["needs_cast"])
+    total_bytes_read = 0
+    target = breakdown_candidate
+
+    class _BreakdownTracer:
+        def record(self, lane, name, start, end, **meta):
+            if meta.get("candidate") != target or lane != "io":
+                return
+            io_ms[name] = io_ms.get(name, 0.0) + (end - start) * 1000.0
+
+    breakdown_tracer = _BreakdownTracer()
+
+    def load_candidate_to_buffer(c_idx, buf_idx):
+        nonlocal total_bytes_read
+        record = io_ms if c_idx == target else None
+        elapsed = _load_candidate_io(ctx, c_idx, buf_idx, record=record)
+        total_bytes_read += ctx["bytes_per_candidate"]
+        return elapsed
+
+    loader = PipelinedLoader(
+        load_candidate_to_buffer,
+        cuda_device=ctx["device"],
+        tracer=breakdown_tracer,
+    )
+
+    if target == 0:
+        t0 = time.perf_counter()
+        ctx["gpu_done_events"][0].synchronize()
+        io_ms["gpu_buffer_wait"] = (time.perf_counter() - t0) * 1000.0
+        loader.load_sync(0, 0)
+    else:
+        loader.load_sync(0, 0)
+    torch.cuda.synchronize()
+
+    print(
+        f"\nMeasuring I/O and GPU breakdown for candidate {target} "
+        f"(after {target} warmup evals)..."
+    )
+
+    for c in tqdm(range(target + 1)):
+        curr_b = c % 2
+        next_b = (c + 1) % 2
+
+        if c > 0:
+            loader.wait()
+
+        if c + 1 < max_evals and c < target:
+            loader.start_async(
+                c + 1,
+                next_b,
+                before_load=ctx["gpu_done_events"][next_b].synchronize,
+            )
+
+        if c == target:
+            markers = []
+            with torch.cuda.stream(ctx["streams"][curr_b]):
+                _dispatch_gpu(ctx, curr_b, markers)
+            torch.cuda.synchronize()
+            gpu_ms.update(_record_gpu_ms(markers, segment_names))
+        else:
+            with torch.cuda.stream(ctx["streams"][curr_b]):
+                _dispatch_gpu(ctx, curr_b)
+
+    loader.wait()
+    torch.cuda.synchronize()
+    ctx["h5_file"].close()
+
+    export_breakdown(
+        breakdown_file,
+        candidate=target,
+        io_ms=io_ms,
+        gpu_ms=gpu_ms,
+        k=k,
+        Nt=Nt,
+    )
+
+    io_total = sum(io_ms.values())
+    gpu_total = sum(gpu_ms.values())
+    print("\n" + "=" * 40)
+    print("     CANDIDATE BREAKDOWN")
+    print("=" * 40)
+    print(f"Candidate           : {target}")
+    print(f"I/O total           : {io_total:.2f} ms")
+    for name in IO_BREAKDOWN_ORDER:
+        if name in io_ms:
+            print(f"  {name:18s}: {io_ms[name]:6.2f} ms ({100 * io_ms[name] / io_total:5.1f}%)")
+    print(f"GPU compute total   : {gpu_total:.2f} ms")
+    for name in segment_names:
+        if name in gpu_ms:
+            print(f"  {name:18s}: {gpu_ms[name]:6.2f} ms ({100 * gpu_ms[name] / gpu_total:5.1f}%)")
+    print(f"Breakdown saved to  : {breakdown_file}")
+    print("=" * 40 + "\n")
+
+
+IO_BREAKDOWN_ORDER = ["gpu_buffer_wait", "hdf5_read_si", "hdf5_read_ii", "hdf5_read"]
+
+
 def run_timeline(
     h5_path,
     Nt,
@@ -285,9 +434,6 @@ def run_timeline(
     start_candidate,
     num_plot_candidates,
     timeline_record_from=0,
-    objective="doptimal",
-    h5_store_a_inv=None,
-    h5_store_b=None,
 ):
     if timeline_record_from < 0 or timeline_record_from >= max_evals:
         raise ValueError(
@@ -295,96 +441,80 @@ def run_timeline(
             f"got {timeline_record_from}"
         )
 
-    ctx = _setup_pipeline(
-        h5_path,
-        Nt,
-        k,
-        max_evals,
-        r_sq,
-        precision,
-        objective=objective,
-        h5_store_a_inv=h5_store_a_inv,
-        h5_store_b=h5_store_b,
+    timeline_capture_from = max(0, timeline_record_from - 1)
+    timeline_begin_iter = (
+        max(0, timeline_capture_from - 1) if timeline_record_from > 0 else 0
     )
 
+    ctx = _setup_pipeline(h5_path, Nt, k, max_evals, r_sq, precision)
+
     tracer = TimelineTracer()
-    record_state = {"enabled": timeline_record_from == 0, "tracer": tracer}
+    record_state = {"enabled": timeline_capture_from == 0, "tracer": tracer}
     total_bytes_read = 0
-    gpu_start_events = [torch.cuda.Event(enable_timing=True) for _ in range(2)]
-    gpu_end_events = [torch.cuda.Event(enable_timing=True) for _ in range(2)]
     gpu_wall_starts = [0.0, 0.0]
+    io_prefetch_start: dict[int, float] = {}
     loader = None
 
     def _begin_recording(c):
         record_state["enabled"] = True
         record_state["tracer"] = TimelineTracer()
         loader.tracer = record_state["tracer"]
-        print(f"Recording timeline from candidate {c} (warmup complete).")
+        print(
+            f"Recording timeline from candidate {timeline_capture_from} "
+            f"(plot window starts at {timeline_record_from}; loop index {c})."
+        )
 
-    def _record_gpu(done_candidate, done_b):
-        if not record_state["enabled"] or done_candidate < timeline_record_from:
+    def _sync_and_record_gpu(buf_idx, candidate):
+        ctx["gpu_done_events"][buf_idx].synchronize()
+        if not record_state["enabled"] or candidate < timeline_capture_from:
             return
-        gpu_ms = gpu_start_events[done_b].elapsed_time(gpu_end_events[done_b])
+        t_end = record_state["tracer"].now()
         record_state["tracer"].record(
             "gpu",
             "compute",
-            gpu_wall_starts[done_b],
-            gpu_wall_starts[done_b] + gpu_ms / 1000.0,
-            candidate=done_candidate,
-            buffer=done_b,
+            gpu_wall_starts[buf_idx],
+            t_end,
+            candidate=candidate,
+            buffer=buf_idx,
         )
 
     def load_candidate_to_buffer(c_idx, buf_idx):
         nonlocal total_bytes_read
-
-        t0 = time.perf_counter()
-        col_start = ctx["candidate_sequence"][c_idx] * ctx["Nt"]
-        col_end = col_start + ctx["Nt"]
-
-        np_Si_pinned_view = ctx["pinned_Si"][buf_idx].numpy()
-        np_ii_pinned_view = ctx["pinned_ii"][buf_idx].numpy()
-        load_si_column_blocks(
-            ctx["h5_dset"],
-            col_start,
-            col_end,
-            ctx["Nt"],
-            np_Si_pinned_view,
-            ctx["si_read_plan"],
-            slab_view=ctx["si_slab_np"],
-        )
-        load_ii_block(ctx["h5_dset"], col_start, col_end, np_ii_pinned_view)
-
-        t1 = time.perf_counter()
-        if record_state["enabled"] and c_idx >= timeline_record_from:
-            record_state["tracer"].record(
-                "io",
-                "hdf5_read",
-                t0,
-                t1,
-                candidate=c_idx,
-                buffer=buf_idx,
-            )
+        elapsed = _load_candidate_io(ctx, c_idx, buf_idx)
         total_bytes_read += ctx["bytes_per_candidate"]
-        return t1 - t0
+        return elapsed
 
     loader = PipelinedLoader(
         load_candidate_to_buffer,
         cuda_device=ctx["device"],
-        tracer=tracer if record_state["enabled"] else None,
+        tracer=None,
     )
+    if record_state["enabled"]:
+        io_prefetch_start[0] = tracer.now()
     loader.load_sync(0, 0)
+    if record_state["enabled"]:
+        record_state["tracer"].record(
+            "io",
+            "hdf5_read",
+            io_prefetch_start[0],
+            record_state["tracer"].now(),
+            candidate=0,
+            buffer=0,
+        )
     torch.cuda.synchronize()
 
     if timeline_record_from > 0:
         print(
-            f"\nRunning {timeline_record_from} warmup evals, then capturing overlap "
-            f"timeline through candidate {max_evals - 1}..."
+            f"\nRunning {timeline_begin_iter} warmup evals, then capturing overlap "
+            f"timeline from candidate {timeline_capture_from} through "
+            f"candidate {max_evals - 1} (plot window starts at "
+            f"{timeline_record_from})..."
         )
     else:
         print(f"\nCapturing overlap timeline for {max_evals} candidates...")
 
     for c in tqdm(range(max_evals)):
-        if c == timeline_record_from and timeline_record_from > 0:
+        if c == timeline_begin_iter and timeline_record_from > 0:
             _begin_recording(c)
 
         curr_b = c % 2
@@ -392,33 +522,47 @@ def run_timeline(
 
         if c > 0:
             loader.wait()
-
-        if c + 1 < max_evals:
-            loader.start_async(
-                c + 1,
-                next_b,
-                before_load=ctx["gpu_done_events"][next_b].synchronize,
-            )
-
-        if c >= 2:
-            _record_gpu(c - 2, (c - 2) % 2)
+            if (
+                record_state["enabled"]
+                and c >= timeline_capture_from
+                and c in io_prefetch_start
+            ):
+                record_state["tracer"].record(
+                    "io",
+                    "hdf5_read",
+                    io_prefetch_start[c],
+                    record_state["tracer"].now(),
+                    candidate=c,
+                    buffer=curr_b,
+                )
 
         gpu_wall_starts[curr_b] = (
             record_state["tracer"].now() if record_state["enabled"] else time.perf_counter()
         )
         with torch.cuda.stream(ctx["streams"][curr_b]):
-            gpu_start_events[curr_b].record(ctx["streams"][curr_b])
-            cand_idx = int(ctx["candidate_sequence"][c])
-            _dispatch_gpu(ctx, curr_b, candidate_idx=cand_idx)
-            gpu_end_events[curr_b].record(ctx["streams"][curr_b])
+            _dispatch_gpu(ctx, curr_b)
+
+        if c + 1 < max_evals:
+            gpu_cand = c - 1
+            sync_buf = next_b
+
+            def _before_load(candidate=gpu_cand, buf=sync_buf):
+                if candidate >= 0:
+                    _sync_and_record_gpu(buf, candidate)
+                else:
+                    ctx["gpu_done_events"][buf].synchronize()
+
+            if record_state["enabled"]:
+                io_prefetch_start[c + 1] = record_state["tracer"].now()
+            loader.start_async(c + 1, next_b, before_load=_before_load)
 
     loader.wait()
     torch.cuda.synchronize()
 
-    if max_evals >= 1:
-        _record_gpu(max_evals - 1, (max_evals - 1) % 2)
     if max_evals >= 2:
-        _record_gpu(max_evals - 2, (max_evals - 2) % 2)
+        _sync_and_record_gpu((max_evals - 2) % 2, max_evals - 2)
+    if max_evals >= 1:
+        _sync_and_record_gpu((max_evals - 1) % 2, max_evals - 1)
 
     ctx["h5_file"].close()
     plot_start = start_candidate if start_candidate > 0 else timeline_record_from
@@ -428,10 +572,10 @@ def run_timeline(
         num_candidates=num_plot_candidates,
         focus_candidate=plot_start,
         timeline_record_from=timeline_record_from,
+        timeline_capture_from=timeline_capture_from,
         max_evals=max_evals,
         k=k,
         Nt=Nt,
-        objective=objective,
     )
     _print_io_summary(
         total_bytes_read,
@@ -439,35 +583,16 @@ def run_timeline(
         trace_file,
         extra_lines=[
             f"Events recorded     : {len(record_state['tracer'].events)}",
-            f"Recording started at: candidate {timeline_record_from}",
+            f"Plot window starts  : candidate {timeline_record_from}",
+            f"Capture starts at   : candidate {timeline_capture_from}",
         ],
     )
 
 
-def run_profiler(
-    h5_path,
-    Nt,
-    k,
-    max_evals,
-    r_sq,
-    precision,
-    trace_file,
-    objective="doptimal",
-    h5_store_a_inv=None,
-    h5_store_b=None,
-):
+def run_profiler(h5_path, Nt, k, max_evals, r_sq, precision, trace_file):
     # Single-GPU profiling script: avoid multi-device probe overhead.
     ctx = _setup_pipeline(
-        h5_path,
-        Nt,
-        k,
-        max_evals,
-        r_sq,
-        precision,
-        device=torch.device("cuda:0"),
-        objective=objective,
-        h5_store_a_inv=h5_store_a_inv,
-        h5_store_b=h5_store_b,
+        h5_path, Nt, k, max_evals, r_sq, precision, device=torch.device("cuda:0")
     )
     total_bytes_read = 0
 
@@ -525,7 +650,6 @@ def run_profiler(
 
                 with record_function("GPU_Stream_Dispatch"):
                     with torch.cuda.stream(ctx["streams"][curr_b]):
-                        cand_idx = int(ctx["candidate_sequence"][c])
                         with record_function("H2D_Transfer"):
                             ctx["K_Si_gpu_raw"][curr_b].copy_(
                                 ctx["pinned_Si"][curr_b], non_blocking=True
@@ -567,30 +691,6 @@ def run_profiler(
                                     ctx["dummy_info"][curr_b],
                                 ),
                             )
-
-                            if ctx["objective"] == "qoi":
-                                fill_h_submatrix_pinned(
-                                    ctx["b_np"],
-                                    ctx["Nt"],
-                                    ctx["mock_S_indices"].tolist(),
-                                    cand_idx,
-                                    ctx["qoi_bufs"]["pinned_H"][curr_b].numpy(),
-                                )
-                                _ = score_goal_from_schur_buffers(
-                                    curr_b,
-                                    ctx["qoi_bufs"],
-                                    ctx["L_S"],
-                                    ctx["K_Si_gpu_math"][curr_b],
-                                    ctx["K_ii_gpu_math"][curr_b],
-                                    ctx["b_np"],
-                                    ctx["mock_S_indices"].tolist(),
-                                    cand_idx,
-                                    ctx["a_inv"],
-                                    ctx["identity_nq"],
-                                    ctx["r_sq"],
-                                    len(ctx["mock_S_indices"]),
-                                    ctx["Nt"],
-                                )
 
                         ctx["gpu_done_events"][curr_b].record(ctx["streams"][curr_b])
 
@@ -635,7 +735,10 @@ if __name__ == "__main__":
         "--timeline_record_from",
         type=int,
         default=0,
-        help="Skip initial candidates and start timeline recording here (warmup mode)",
+        help=(
+            "Plot-window start candidate. Timeline events are captured from "
+            "one candidate earlier (x-1) so the prior GPU stream tail is included."
+        ),
     )
     parser.add_argument(
         "--focus_candidate",
@@ -644,14 +747,22 @@ if __name__ == "__main__":
         help="Deprecated alias for --start_candidate",
     )
     parser.add_argument(
-        "--objective",
-        type=str,
-        choices=["doptimal", "qoi"],
-        default="doptimal",
-        help="Profile D-optimal or goal-oriented QOI candidate evaluation.",
+        "--breakdown",
+        action="store_true",
+        help="Profile I/O and GPU sub-ops for one candidate (separate from timeline)",
     )
-    parser.add_argument("--h5_store_A_inv", type=str, default=None)
-    parser.add_argument("--h5_store_B", type=str, default=None)
+    parser.add_argument(
+        "--breakdown_candidate",
+        type=int,
+        default=0,
+        help="Candidate index for --breakdown (default: 0)",
+    )
+    parser.add_argument(
+        "--breakdown_file",
+        type=str,
+        default="io_candidate_breakdown.json",
+        help="JSON output for --breakdown",
+    )
 
     args = parser.parse_args()
     start_candidate = args.start_candidate
@@ -661,7 +772,18 @@ if __name__ == "__main__":
         "io_overlap_timeline.json" if args.timeline else "io_compute_overlap.json"
     )
 
-    if args.timeline:
+    if args.breakdown:
+        run_breakdown(
+            args.h5_path,
+            args.Nt,
+            args.k,
+            max(args.max_evals, args.breakdown_candidate + 2),
+            args.r_sq,
+            args.precision,
+            args.breakdown_file,
+            args.breakdown_candidate,
+        )
+    elif args.timeline:
         run_timeline(
             args.h5_path,
             args.Nt,
@@ -673,9 +795,6 @@ if __name__ == "__main__":
             start_candidate,
             args.num_plot_candidates,
             args.timeline_record_from,
-            objective=args.objective,
-            h5_store_a_inv=args.h5_store_A_inv,
-            h5_store_b=args.h5_store_B,
         )
     else:
         run_profiler(
@@ -686,7 +805,4 @@ if __name__ == "__main__":
             args.r_sq,
             args.precision,
             trace_file,
-            objective=args.objective,
-            h5_store_a_inv=args.h5_store_A_inv,
-            h5_store_b=args.h5_store_B,
         )

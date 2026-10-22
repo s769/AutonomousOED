@@ -2,12 +2,7 @@ import torch
 import gc
 import argparse
 import numpy as np
-import matplotlib.pyplot as plt
 import os
-import seaborn as sns
-import matplotlib.transforms as transforms
-
-from qoi_ops import allocate_qoi_candidate_buffers, make_synthetic_qoi_auxiliary, score_goal_from_schur_buffers
 
 
 def cleanup():
@@ -15,6 +10,18 @@ def cleanup():
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
+
+
+def _trsm_leading_size(n, pad_when_mult_of_128):
+    """Return TRSM leading dimension, optionally bumping multiples of 128 by 1.
+
+    Some hipBLAS builds misbehave when the triangular size is a multiple of
+    128. The workaround is to solve a (n+1) system and slice the result back
+    to n. Leave this off for cuBLAS.
+    """
+    if pad_when_mult_of_128 and n > 0 and n % 128 == 0:
+        return n + 1
+    return n
 
 
 def _load_csv_rows(filename):
@@ -31,7 +38,7 @@ def _load_csv_rows(filename):
     return existing_data
 
 
-def run_benchmark(filename, Nt, max_budget, step, runs, objective="doptimal", nq_dim=32):
+def run_benchmark(filename, Nt, max_budget, step, runs, pad_trsm_mult128=False):
     if not torch.cuda.is_available():
         raise RuntimeError(
             "CUDA is not available! This benchmark requires an active GPU."
@@ -54,27 +61,14 @@ def run_benchmark(filename, Nt, max_budget, step, runs, objective="doptimal", nq
         except Exception as e:
             print(f"Could not read existing file: {e}. Starting from scratch.")
 
-    include_qoi = objective in ("qoi", "both")
-    include_dopt = objective in ("doptimal", "both")
-
-    b_np = None
-    a_inv = None
-    identity_nq = None
-    if include_qoi:
-        max_rows = max_budget * Nt
-        b_np, a_inv, identity_nq = make_synthetic_qoi_auxiliary(
-            max_rows, nq_dim, dtype, device, seed=0
+    if pad_trsm_mult128:
+        print(
+            "TRSM pad-when-mult-of-128: ON "
+            "(Schur paths use n+1 then slice when k*Nt % 128 == 0)"
         )
 
-    header = "k,mem_N_OOP,mem_N_IP,mem_S_OOP,mem_S_IP,time_N_OOP,time_N_IP,time_S_OOP,time_S_IP"
-    if include_qoi:
-        header += ",mem_QOI,time_QOI"
-
     print(
-        f"{'k':<4} | {'Mem: N-OOP':<10} | {'N-IP':<8} | {'S-OOP':<8} | {'S-IP':<8}"
-        + (" | {'QOI':<8}" if include_qoi else "")
-        + f" || {'Time: N-OOP':<11} | {'N-IP':<8} | {'S-OOP':<8} | {'S-IP':<8}"
-        + (" | {'QOI':<8}" if include_qoi else "")
+        f"{'k':<4} | {'Mem: N-OOP':<10} | {'N-IP':<8} | {'S-OOP':<8} | {'S-IP':<8} || {'Time: N-OOP':<11} | {'N-IP':<8} | {'S-OOP':<8} | {'S-IP':<8}"
     )
     print("-" * 105)
 
@@ -85,11 +79,12 @@ def run_benchmark(filename, Nt, max_budget, step, runs, objective="doptimal", nq
     oom_n_ip = False
     oom_s_oop = False
     oom_s_ip = False
-    oom_qoi = False
 
     with torch.no_grad():
         for k in range(10, max_budget + 1, step):
             current_size = k * Nt
+            trsm_size = _trsm_leading_size(current_size, pad_trsm_mult128)
+            pad_trsm = trsm_size != current_size
 
             # Initialize defaults
             vals = {
@@ -102,15 +97,11 @@ def run_benchmark(filename, Nt, max_budget, step, runs, objective="doptimal", nq
                 "t_so": float("nan"),
                 "t_si": float("nan"),
             }
-            if include_qoi:
-                vals["m_qoi"] = float("nan")
-                vals["t_qoi"] = float("nan")
             needs = {
-                "n_oop": include_dopt and not oom_n_oop,
-                "n_ip": include_dopt and not oom_n_ip,
-                "s_oop": include_dopt and not oom_s_oop,
-                "s_ip": include_dopt and not oom_s_ip,
-                "qoi": include_qoi and not oom_qoi,
+                "n_oop": not oom_n_oop,
+                "n_ip": not oom_n_ip,
+                "s_oop": not oom_s_oop,
+                "s_ip": not oom_s_ip,
             }
 
             # Override with existing data if present
@@ -128,8 +119,6 @@ def run_benchmark(filename, Nt, max_budget, step, runs, objective="doptimal", nq
                     e[6],
                     e[7],
                 )
-                if include_qoi and len(e) >= 10:
-                    vals["m_qoi"], vals["t_qoi"] = e[8], e[9]
 
                 if not np.isnan(vals["m_no"]) and not np.isnan(vals["t_no"]):
                     needs["n_oop"] = False
@@ -139,33 +128,24 @@ def run_benchmark(filename, Nt, max_budget, step, runs, objective="doptimal", nq
                     needs["s_oop"] = False
                 if not np.isnan(vals["m_si"]) and not np.isnan(vals["t_si"]):
                     needs["s_ip"] = False
-                if include_qoi and not np.isnan(vals.get("m_qoi", float("nan"))) and not np.isnan(
-                    vals.get("t_qoi", float("nan"))
-                ):
-                    needs["qoi"] = False
 
             if not any(needs.values()):
-                qoi_mem = f" | {vals['m_qoi']:<8.3f}" if include_qoi else ""
-                qoi_time = f" | {vals['t_qoi']:<8.3f}" if include_qoi else ""
                 print(
-                    f"{k:<4} | {vals['m_no']:<10.3f} | {vals['m_ni']:<8.3f} | {vals['m_so']:<8.3f} | {vals['m_si']:<8.3f}"
-                    f"{qoi_mem} || {vals['t_no']:<11.3f} | {vals['t_ni']:<8.3f} | {vals['t_so']:<8.3f} | {vals['t_si']:<8.3f}"
-                    f"{qoi_time} (Skip)"
+                    f"{k:<4} | {vals['m_no']:<10.3f} | {vals['m_ni']:<8.3f} | {vals['m_so']:<8.3f} | {vals['m_si']:<8.3f} || {vals['t_no']:<11.3f} | {vals['t_ni']:<8.3f} | {vals['t_so']:<8.3f} | {vals['t_si']:<8.3f} (Skip)"
                 )
-                row = [
-                    k,
-                    vals["m_no"],
-                    vals["m_ni"],
-                    vals["m_so"],
-                    vals["m_si"],
-                    vals["t_no"],
-                    vals["t_ni"],
-                    vals["t_so"],
-                    vals["t_si"],
-                ]
-                if include_qoi:
-                    row.extend([vals["m_qoi"], vals["t_qoi"]])
-                results.append(row)
+                results.append(
+                    [
+                        k,
+                        vals["m_no"],
+                        vals["m_ni"],
+                        vals["m_so"],
+                        vals["m_si"],
+                        vals["t_no"],
+                        vals["t_ni"],
+                        vals["t_so"],
+                        vals["t_si"],
+                    ]
+                )
                 continue
 
             cleanup()
@@ -296,11 +276,15 @@ def run_benchmark(filename, Nt, max_budget, step, runs, objective="doptimal", nq
                 cleanup()
                 torch.cuda.reset_peak_memory_stats()
                 try:
-                    L_S, K_Si, K_ii = (
-                        L_S_cpu.to(device),
-                        K_Si_cpu.to(device),
-                        K_ii_cpu.to(device),
-                    )
+                    K_ii = K_ii_cpu.to(device)
+                    if pad_trsm:
+                        # hipBLAS workaround: TRSM at n+1, then use Y[:n].
+                        L_S = torch.eye(trsm_size, dtype=dtype, device=device)
+                        K_Si = torch.zeros(
+                            (trsm_size, Nt), dtype=dtype, device=device
+                        )
+                    else:
+                        L_S, K_Si = L_S_cpu.to(device), K_Si_cpu.to(device)
 
                     # Pre-allocate all distinct buffers
                     dummy_L = torch.empty((Nt, Nt), dtype=dtype, device=device)
@@ -310,7 +294,8 @@ def run_benchmark(filename, Nt, max_budget, step, runs, objective="doptimal", nq
 
                     # Peak Memory Run
                     torch.linalg.solve_triangular(L_S, K_Si, upper=False, out=Y)
-                    torch.addmm(K_ii, Y.T, Y, alpha=-1.0, beta=1.0, out=M)
+                    Y_n = Y[:current_size]
+                    torch.addmm(K_ii, Y_n.T, Y_n, alpha=-1.0, beta=1.0, out=M)
                     torch.linalg.cholesky_ex(M, out=(dummy_L, dummy_info))
 
                     vals["m_so"] = torch.cuda.max_memory_allocated() / (1024**3)
@@ -320,7 +305,8 @@ def run_benchmark(filename, Nt, max_budget, step, runs, objective="doptimal", nq
                     for _ in range(runs):
                         start_event.record()
                         torch.linalg.solve_triangular(L_S, K_Si, upper=False, out=Y)
-                        torch.addmm(K_ii, Y.T, Y, alpha=-1.0, beta=1.0, out=M)
+                        Y_n = Y[:current_size]
+                        torch.addmm(K_ii, Y_n.T, Y_n, alpha=-1.0, beta=1.0, out=M)
                         torch.linalg.cholesky_ex(
                             M, check_errors=False, out=(dummy_L, dummy_info)
                         )
@@ -331,7 +317,7 @@ def run_benchmark(filename, Nt, max_budget, step, runs, objective="doptimal", nq
 
                 except torch.cuda.OutOfMemoryError:
                     oom_s_oop = True
-                L_S = K_Si = K_ii = Y = M = dummy_L = dummy_info = None
+                L_S = K_Si = K_ii = Y = M = dummy_L = dummy_info = Y_n = None
 
             # ==========================================
             # 4. SCHUR STRICT IN-PLACE (S-IP)
@@ -340,11 +326,14 @@ def run_benchmark(filename, Nt, max_budget, step, runs, objective="doptimal", nq
                 cleanup()
                 torch.cuda.reset_peak_memory_stats()
                 try:
-                    L_S, K_Si, K_ii = (
-                        L_S_cpu.to(device),
-                        K_Si_cpu.to(device),
-                        K_ii_cpu.to(device),
-                    )
+                    K_ii = K_ii_cpu.to(device)
+                    if pad_trsm:
+                        L_S = torch.eye(trsm_size, dtype=dtype, device=device)
+                        K_Si = torch.zeros(
+                            (trsm_size, Nt), dtype=dtype, device=device
+                        )
+                    else:
+                        L_S, K_Si = L_S_cpu.to(device), K_Si_cpu.to(device)
 
                     dummy_info = torch.empty((), dtype=torch.int32, device=device)
                     K_Si_tmp = K_Si.clone()
@@ -354,7 +343,8 @@ def run_benchmark(filename, Nt, max_budget, step, runs, objective="doptimal", nq
                     torch.linalg.solve_triangular(
                         L_S, K_Si_tmp, upper=False, out=K_Si_tmp
                     )
-                    K_ii_tmp.addmm_(K_Si_tmp.T, K_Si_tmp, alpha=-1.0, beta=1.0)
+                    Y_n = K_Si_tmp[:current_size]
+                    K_ii_tmp.addmm_(Y_n.T, Y_n, alpha=-1.0, beta=1.0)
                     torch.linalg.cholesky_ex(K_ii_tmp, out=(K_ii_tmp, dummy_info))
 
                     vals["m_si"] = torch.cuda.max_memory_allocated() / (1024**3)
@@ -369,7 +359,8 @@ def run_benchmark(filename, Nt, max_budget, step, runs, objective="doptimal", nq
                         torch.linalg.solve_triangular(
                             L_S, K_Si_tmp, upper=False, out=K_Si_tmp
                         )
-                        K_ii_tmp.addmm_(K_Si_tmp.T, K_Si_tmp, alpha=-1.0, beta=1.0)
+                        Y_n = K_Si_tmp[:current_size]
+                        K_ii_tmp.addmm_(Y_n.T, Y_n, alpha=-1.0, beta=1.0)
                         torch.linalg.cholesky_ex(
                             K_ii_tmp, check_errors=False, out=(K_ii_tmp, dummy_info)
                         )
@@ -381,98 +372,13 @@ def run_benchmark(filename, Nt, max_budget, step, runs, objective="doptimal", nq
 
                 except torch.cuda.OutOfMemoryError:
                     oom_s_ip = True
-                L_S = K_Si = K_ii = K_Si_tmp = K_ii_tmp = dummy_info = None
-
-            # ==========================================
-            # 5. SCHUR IN-PLACE + QOI (S-IP-QOI)
-            # ==========================================
-            if needs["qoi"]:
-                cleanup()
-                torch.cuda.reset_peak_memory_stats()
-                try:
-                    L_S, K_Si, K_ii = (
-                        L_S_cpu.to(device),
-                        K_Si_cpu.to(device),
-                        K_ii_cpu.to(device),
-                    )
-                    dummy_info = torch.empty((), dtype=torch.int32, device=device)
-                    K_Si_tmp = K_Si.clone()
-                    K_ii_tmp = K_ii.clone()
-                    qoi_bufs = allocate_qoi_candidate_buffers(
-                        max_budget * Nt + Nt, nq_dim, dtype, device, num_buffers=1
-                    )
-                    s_indices = list(range(k))
-                    candidate_idx = k
-
-                    torch.linalg.solve_triangular(
-                        L_S, K_Si_tmp, upper=False, out=K_Si_tmp
-                    )
-                    K_ii_tmp.addmm_(K_Si_tmp.T, K_Si_tmp, alpha=-1.0, beta=1.0)
-                    torch.linalg.cholesky_ex(
-                        K_ii_tmp, check_errors=False, out=(K_ii_tmp, dummy_info)
-                    )
-                    _ = score_goal_from_schur_buffers(
-                        0,
-                        qoi_bufs,
-                        L_S,
-                        K_Si_tmp,
-                        K_ii_tmp,
-                        b_np,
-                        s_indices,
-                        candidate_idx,
-                        a_inv,
-                        identity_nq,
-                        1.0,
-                        k,
-                        Nt,
-                    )
-
-                    vals["m_qoi"] = torch.cuda.max_memory_allocated() / (1024**3)
-
-                    t_accum = 0.0
-                    for _ in range(runs):
-                        K_Si_tmp.copy_(K_Si)
-                        K_ii_tmp.copy_(K_ii)
-                        start_event.record()
-                        torch.linalg.solve_triangular(
-                            L_S, K_Si_tmp, upper=False, out=K_Si_tmp
-                        )
-                        K_ii_tmp.addmm_(K_Si_tmp.T, K_Si_tmp, alpha=-1.0, beta=1.0)
-                        torch.linalg.cholesky_ex(
-                            K_ii_tmp, check_errors=False, out=(K_ii_tmp, dummy_info)
-                        )
-                        _ = score_goal_from_schur_buffers(
-                            0,
-                            qoi_bufs,
-                            L_S,
-                            K_Si_tmp,
-                            K_ii_tmp,
-                            b_np,
-                            s_indices,
-                            candidate_idx,
-                            a_inv,
-                            identity_nq,
-                            1.0,
-                            k,
-                            Nt,
-                        )
-                        end_event.record()
-                        torch.cuda.synchronize()
-                        t_accum += start_event.elapsed_time(end_event) / 1000.0
-                    vals["t_qoi"] = t_accum / runs
-
-                except torch.cuda.OutOfMemoryError:
-                    oom_qoi = True
-                L_S = K_Si = K_ii = K_Si_tmp = K_ii_tmp = dummy_info = None
+                L_S = K_Si = K_ii = K_Si_tmp = K_ii_tmp = dummy_info = Y_n = None
 
             L_S_cpu = K_Si_cpu = K_ii_cpu = None
 
-            qoi_mem = f" | {vals['m_qoi']:<8.3f}" if include_qoi else ""
-            qoi_time = f" | {vals['t_qoi']:<8.3f}" if include_qoi else ""
+            pad_tag = " (TRSM n+1)" if pad_trsm else ""
             print(
-                f"{k:<4} | {vals['m_no']:<10.3f} | {vals['m_ni']:<8.3f} | {vals['m_so']:<8.3f} | {vals['m_si']:<8.3f}"
-                f"{qoi_mem} || {vals['t_no']:<11.3f} | {vals['t_ni']:<8.3f} | {vals['t_so']:<8.3f} | {vals['t_si']:<8.3f}"
-                f"{qoi_time}"
+                f"{k:<4} | {vals['m_no']:<10.3f} | {vals['m_ni']:<8.3f} | {vals['m_so']:<8.3f} | {vals['m_si']:<8.3f} || {vals['t_no']:<11.3f} | {vals['t_ni']:<8.3f} | {vals['t_so']:<8.3f} | {vals['t_si']:<8.3f}{pad_tag}"
             )
 
             row = [
@@ -486,170 +392,13 @@ def run_benchmark(filename, Nt, max_budget, step, runs, objective="doptimal", nq
                 vals["t_so"],
                 vals["t_si"],
             ]
-            if include_qoi:
-                row.extend([vals["m_qoi"], vals["t_qoi"]])
             results.append(row)
 
+            # Save atomically
+            header = "k,mem_N_OOP,mem_N_IP,mem_S_OOP,mem_S_IP,time_N_OOP,time_N_IP,time_S_OOP,time_S_IP"
             np.savetxt(
                 filename, np.array(results), delimiter=",", header=header, comments=""
             )
-
-
-def plot_results(filename, arch):
-    sns.set_context("paper", font_scale=1.3)
-    sns.set_palette("colorblind")
-    sns.set_style("whitegrid")
-    plt.rcParams["font.weight"] = "bold"
-    plt.rcParams["axes.labelweight"] = "bold"
-    plt.rcParams["axes.titleweight"] = "bold"
-
-    data = np.loadtxt(filename, delimiter=",", skiprows=1)
-    data = np.atleast_2d(data)
-    k_vals = data[:, 0]
-
-    # Extract Memory
-    m_no, m_ni, m_so, m_si = data[:, 1], data[:, 2], data[:, 3], data[:, 4]
-    # Extract Time
-    t_no, t_ni, t_so, t_si = data[:, 5], data[:, 6], data[:, 7], data[:, 8]
-    has_qoi = data.shape[1] >= 10
-    t_qoi = data[:, 9] if has_qoi else None
-
-    # Define styling dictionary to keep plots consistent
-    styles = {
-        "N_OOP": {
-            "marker": "o",
-            "linestyle": "-",
-            "label": "Naive (Out-of-Place)",
-        },
-        "N_IP": {
-            "marker": "v",
-            "linestyle": "--",
-            "label": "Naive (In-Place)",
-        },
-        "S_OOP": {
-            "marker": "^",
-            "linestyle": ":",
-            "label": "Schur Update (Out-of-Place)",
-        },
-        "S_IP": {
-            "marker": "s",
-            "linestyle": "-",
-            "label": "Schur Update (In-Place)",
-        },
-        "QOI": {
-            "marker": "D",
-            "linestyle": "-.",
-            "label": "Schur + QOI Objective",
-        },
-    }
-
-    # ---------------------------
-    # PLOT 1: MEMORY
-    # ---------------------------
-    fig1, ax1 = plt.subplots(figsize=(6, 4.5), dpi=300)
-
-    plot_data_mem = [
-        (m_no, "N_OOP"),
-        (m_ni, "N_IP"),
-        (m_so, "S_OOP"),
-        (m_si, "S_IP"),
-    ]
-    if has_qoi:
-        plot_data_mem.append((data[:, 8], "QOI"))
-
-    for arr, key in plot_data_mem:
-        mask = np.isfinite(arr)
-        ax1.plot(k_vals[mask], arr[mask], linewidth=2.5, markersize=6, **styles[key])
-
-    gpu_details = {
-        "mi250x": {"name": "AMD MI250X", "vram": 64.0, "label": "MI250X VRAM LIMIT"},
-        "a100": {"name": "NVIDIA A100", "vram": 80.0, "label": "A100 VRAM LIMIT"},
-        "gh200": {"name": "NVIDIA GH200", "vram": 96.0, "label": "GH200 VRAM LIMIT"},
-    }
-
-    max_vram = max(details["vram"] for details in gpu_details.values())
-    ax1.set_ylim(0, max_vram * 1.15)
-
-    trans = transforms.blended_transform_factory(ax1.transAxes, ax1.transData)
-
-    for arc in gpu_details:
-        ax1.axhline(
-            y=gpu_details[arc]["vram"],
-            color="#555555",
-            linestyle="--",
-            alpha=0.8,
-        )
-        ax1.text(
-            0.02,
-            gpu_details[arc]["vram"] + 1,
-            gpu_details[arc]["label"],
-            transform=trans,
-            fontweight="bold",
-            fontsize=10,
-            color="black",
-            va="bottom",
-            bbox=dict(facecolor="white", edgecolor="none", alpha=0.85, pad=1.5),
-        )
-
-    ax1.set_xlabel(r"Number of Selected Sensors", fontweight="bold")
-    ax1.set_ylabel(r"Peak GPU VRAM Allocated (GB)", fontweight="bold")
-    ax1.tick_params(axis="both", which="major")
-    ax1.legend(loc="lower right", frameon=True, shadow=True)
-
-    plt.tight_layout()
-    mem_plot_file = filename.replace(".csv", "_memory.pdf")
-    fig1.savefig(mem_plot_file, format="pdf", bbox_inches="tight")
-    print(f"Memory plot saved to {mem_plot_file}")
-
-    # ---------------------------
-    # PLOT 2: TIME WITH INSET
-    # ---------------------------
-    fig2, ax2 = plt.subplots(figsize=(6, 4.5), dpi=300)
-
-    plot_data_time = [(t_no, "N_OOP"), (t_ni, "N_IP"), (t_so, "S_OOP"), (t_si, "S_IP")]
-    if has_qoi:
-        plot_data_time.append((t_qoi, "QOI"))
-
-    for arr, key in plot_data_time:
-        mask = np.isfinite(arr)
-        ax2.plot(k_vals[mask], arr[mask], **styles[key])
-
-    ax2.set_xlabel(r"Number of Selected Sensors ($k$)", fontweight="bold")
-    ax2.set_ylabel("Compute Time per Candidate (s)", fontweight="bold")
-    ax2.tick_params(axis="both", which="major")
-    ax2.legend(loc="upper left", frameon=True, shadow=True)
-
-    # --- CREATE THE ZOOMED INSET ---
-    valid_so = np.isfinite(t_so)
-    valid_si = np.isfinite(t_si)
-
-    if np.any(valid_so) and np.any(valid_si):
-        axins = ax2.inset_axes([0.55, 0.25, 0.4, 0.4])
-
-        axins.plot(k_vals[valid_so], t_so[valid_so], **styles["S_OOP"])
-        axins.plot(k_vals[valid_si], t_si[valid_si], **styles["S_IP"])
-
-        max_k_valid = max(k_vals[valid_so].max(), k_vals[valid_si].max())
-        zoom_start_k = max_k_valid * 0.75
-        axins.set_xlim(zoom_start_k, max_k_valid)
-
-        zoom_mask_so = valid_so & (k_vals >= zoom_start_k)
-        zoom_mask_si = valid_si & (k_vals >= zoom_start_k)
-
-        if np.any(zoom_mask_so) and np.any(zoom_mask_si):
-            min_y = min(t_so[zoom_mask_so].min(), t_si[zoom_mask_si].min())
-            max_y = max(t_so[zoom_mask_so].max(), t_si[zoom_mask_si].max())
-            y_margin = (max_y - min_y) * 0.15 if max_y > min_y else max_y * 0.15 + 1e-12
-            axins.set_ylim(min_y - y_margin, max_y + y_margin)
-
-        axins.tick_params(labelsize=9)
-        axins.grid(True, linestyle=":", alpha=0.6)
-        ax2.indicate_inset_zoom(axins, edgecolor="black", alpha=0.3)
-
-    plt.tight_layout()
-    time_plot_file = filename.replace(".csv", "_time_inset.pdf")
-    fig2.savefig(time_plot_file, format="pdf", bbox_inches="tight")
-    print(f"Time plot with inset saved to {time_plot_file}")
 
 
 if __name__ == "__main__":
@@ -660,31 +409,21 @@ if __name__ == "__main__":
     parser.add_argument("--step", type=int, default=10)
     parser.add_argument("--runs", type=int, default=10)
     parser.add_argument(
-        "--objective",
-        type=str,
-        choices=["doptimal", "qoi", "both"],
-        default="doptimal",
-        help="Benchmark D-optimal variants, QOI Schur path, or both.",
+        "--pad_trsm_mult128",
+        action="store_true",
+        help=(
+            "hipBLAS workaround: when k*Nt is a multiple of 128, run Schur "
+            "solve_triangular at size n+1 and slice the result back to n. "
+            "Leave off for cuBLAS."
+        ),
     )
-    parser.add_argument(
-        "--nq_dim",
-        type=int,
-        default=32,
-        help="QoI dimension for synthetic B/A_inv in QOI benchmark.",
-    )
-    parser.add_argument("--plot_only", action="store_true")
-    parser.add_argument("--arch", type=str, default="a100")
     args = parser.parse_args()
 
-    if args.plot_only:
-        plot_results(args.file, args.arch)
-    else:
-        run_benchmark(
-            args.file,
-            Nt=args.Nt,
-            max_budget=args.max_budget,
-            step=args.step,
-            runs=args.runs,
-            objective=args.objective,
-            nq_dim=args.nq_dim,
-        )
+    run_benchmark(
+        args.file,
+        Nt=args.Nt,
+        max_budget=args.max_budget,
+        step=args.step,
+        runs=args.runs,
+        pad_trsm_mult128=args.pad_trsm_mult128,
+    )
