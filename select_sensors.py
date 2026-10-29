@@ -15,7 +15,9 @@ import numpy as np
 from mpi4py import MPI
 from tqdm import tqdm
 import argparse
+import json
 import math
+import time
 
 from cuda_device import resolve_local_rank, resolve_torch_device
 from h5_batch_io import build_si_read_plan, load_ii_block, load_si_column_blocks
@@ -558,7 +560,19 @@ def main():
             "are dropped from the restart prefix."
         ),
     )
+    parser.add_argument(
+        "--wait_for_go",
+        type=str,
+        default=None,
+        help=(
+            "After loading K and rebuilding the retained Cholesky factor, "
+            "block until this file exists, then run the greedy loop. Used by "
+            "the demo to split prepare vs selection."
+        ),
+    )
     args = parser.parse_args()
+    n_at_rebuild = 0
+    t_sel0 = None
 
     if args.objective == "qoi" and (not args.h5_store_A_inv or not args.h5_store_B):
         raise ValueError("--objective qoi requires --h5_store_A_inv and --h5_store_B")
@@ -891,7 +905,7 @@ def main():
                 K_S_rebuilt = None
 
         if K_S_rebuilt is None:
-            L_S_global, L_S = _rebuild_L_S_by_replay(
+            L_replay, _ = _rebuild_L_S_by_replay(
                 h5_dset,
                 Nt,
                 S_indices,
@@ -900,6 +914,15 @@ def main():
                 compute_dtype,
                 torch_h5_dtype,
             )
+            n = int(L_replay.shape[0])
+            # Replay returns an exact |S|×|S| factor. D-opt preallocates the
+            # budget-sized buffer; copy back so the next Schur write fits.
+            if grow_L or L_S_global is None or L_S_global.shape[0] < n:
+                L_S_global = L_replay
+            else:
+                L_S_global[:n, :n] = L_replay
+                del L_replay
+            L_S = L_S_global[:n, :n]
         elif grow_L:
             # Reuse Cholesky storage as L_S (do not allocate a second n×n).
             L_S_global = K_S_rebuilt
@@ -930,6 +953,22 @@ def main():
         diffs = np.diff(np.asarray(log_dets, dtype=float))
         recent_marginals = diffs[-args.rebuild_gain_window :].tolist()
 
+    n_at_rebuild = len(S_indices)
+    t_sel0 = None
+    if args.wait_for_go:
+        if rank == 0:
+            print("DEMO_PHASE=ready", flush=True)
+            print(
+                f"READY_FOR_SELECTION n={n_at_rebuild} waiting on {args.wait_for_go}",
+                flush=True,
+            )
+            while not os.path.isfile(args.wait_for_go):
+                time.sleep(0.05)
+            print("DEMO_PHASE=selecting", flush=True)
+            print("GO received — starting selection", flush=True)
+        comm.Barrier()
+
+    t_sel0 = time.time()
     if rank == 0:
         pbar = tqdm(total=args.budget, initial=len(S_indices), desc="Selecting")
 
@@ -1640,6 +1679,10 @@ def main():
                         if device.type == "cuda":
                             torch.cuda.empty_cache()
                     else:
+                        if L_S_global is None or L_S_global.shape[0] < new_n:
+                            L_S_global = _expand_L_factor(
+                                L_S_global, new_n, device, compute_dtype, rank=rank
+                            )
                         L_S_global[k * Nt : (k + 1) * Nt, : k * Nt] = K_Si_new.T
                         L_S_global[
                             k * Nt : (k + 1) * Nt, k * Nt : (k + 1) * Nt
@@ -1683,6 +1726,23 @@ def main():
                 save_arr = np.array(list(zip(S_indices, log_dets)), dtype="d")
                 np.savetxt(args.checkpoint_file, save_arr, fmt="%d %.18e")
                 print(f"Saved {len(S_indices)} sensors to {args.checkpoint_file}")
+            if t_sel0 is not None:
+                sel_s = time.time() - t_sel0
+                n_start = int(n_at_rebuild) if "n_at_rebuild" in locals() else 0
+                n_new = max(0, len(S_indices) - n_start)
+                timing = {
+                    "selection_seconds": round(sel_s, 2),
+                    "n_start": n_start,
+                    "n_end": int(len(S_indices)),
+                    "n_new": int(n_new),
+                }
+                tfile = args.checkpoint_file + ".timing.json"
+                with open(tfile, "w") as tf:
+                    json.dump(timing, tf, indent=2)
+                print(
+                    f"DEMO_SELECTION_SECONDS={sel_s:.2f} DEMO_N_NEW={n_new}",
+                    flush=True,
+                )
 
 
 if __name__ == "__main__":
