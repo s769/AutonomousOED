@@ -859,6 +859,9 @@ def main(argv=None):
         device = resolve_torch_device(local_rank=resolve_local_rank(rank), mpi_rank=rank)
     if device.type == "cuda":
         torch.cuda.set_device(device)
+    elif rank == 0 and not args.device and torch.cuda.is_available():
+        print("Warning: CUDA is available but no GPU is accessible to this process; running on the CPU. "
+              "Launch with srun inside a GPU allocation (demo/select_wrapper.sh).", flush=True)
     dtype = torch.float64 if args.precision == "double" else torch.float32
     s = float(args.r_sq)
 
@@ -924,6 +927,7 @@ def main(argv=None):
             prob.set_velocity_tensors(**vel)
             del vel
         state = GreedyState(prob, obj, args.velocity, dtype, factor64=args.factor_arith == "double")
+        prob.Gq = None  # the state keeps its own conditioned copy
     except SystemExit:
         raise
     except Exception as e:  # noqa: BLE001 - any rank failing to load must stop the whole job
@@ -951,7 +955,15 @@ def main(argv=None):
                 vals = [state.value] * len(S0)
             print(f"Rebuilt the retained state for {len(S0)} sensors in {time.time() - t0:.1f}s: objective "
                   f"{state.value:.10e} (checkpoint {vals[-1]:.10e})", flush=True)
-        state.base = bcast(vals[-1] if rank == 0 else None)  # continue from the checkpointed value
+        base = None
+        if rank == 0:
+            base = vals[-1]  # continue from the checkpointed value ...
+            if abs(base - state.value) > 1e-3 * max(abs(state.value), 1e-300):
+                # ... unless it belongs to another objective / setup (e.g. a design used as a sensor list)
+                print("Warning: the checkpointed objective does not match the rebuilt state; new values "
+                      "continue from the rebuilt objective.", flush=True)
+                base = state.value
+        state.base = bcast(base)
     n_start = len(S0)
     S = list(S0)
     steps = []
