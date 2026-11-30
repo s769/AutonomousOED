@@ -18,6 +18,19 @@ All large inputs/outputs live in
   goal objective `f = −logdet(I − A⁻¹ Hᵀ K⁻¹ H)`, `H = s B`, equals
   `logdet Γ_q − logdet Γ_q,post` (twice the expected information gain on the QoI).
 - Lagrangian pressure: `d_L(i,t) = d_E(i,t) − ρ g Δt Σ_{τ≤t} m(x_i, τ)`, `ρ g = 1025·9.80665e-6`.
+- **Which K.** Eulerian OED must use `K_prior_4_2d_rebuilt.h5`; `oed_run.py` refuses
+  `K_prior_4_2d.h5`. A full block comparison (`compare_k_2d.py`, 2026-11-30) shows the old 2-D file
+  differs from the rebuilt one in the row strips of 11 sensors (8, 105, 128, 275, 318, 405, 421,
+  430, 437, 489, 511; 6380 of 360000 blocks, differences up to 21 on a scale of 44) and is
+  bit-identical elsewhere. Lagrangian inputs here are built from the AutInv flat
+  `K_prior_4_lagrangian.h5`. `check_k_consistency.py` on 8 random row strips plus those 11: the flat
+  `K_prior_4.h5` equals the rebuilt file to 6e-14, and `K_prior_4_lagrangian.h5` satisfies
+  `C_L = C_E − ρg Σ_{σ≤s} a[i,j,t−σ] − ρg Σ_{τ≤t} a[j,i,s−τ] + (ρg)² Γ[i,j](min(t,s)+1)` against the
+  rebuilt `C_E` to 6e-13.
+- **Noise realisations.** `eval_design.py` takes noisy pressure from the 600-sensor file, AutInv 175
+  runs and `velocity_sweep.py` from the separate 175-sensor file. The same uniform design gives
+  0.451 vs 0.496 (420 s) and 0.497 vs 0.507 (256 s), so noisy `qerr` differences of a few hundredths
+  are within noise; compare designs on the clean error, `qvar` and `f_goal`.
 - "Velocity channel j" = parameter time series at sensor j's mesh index (AutInv augmented obs).
 - The prior is white in time, so `cov(v_j(t), v_j'(t')) = Γ_red[j,j'] δ_tt'`.
 - `a[i,j,ℓ] = cov(p_i(t'+ℓ), v_j(t'))`, zero for ℓ<0 (`a_tensor_*.npz`);
@@ -56,7 +69,13 @@ to the p2q block size; that is the exact MAP for `t ≥ Nt_obs` (causal F, time-
 `$O/test_trunc/`): `k` (flat 175-sensor Lagrangian K → 2-D, 256 s) equals direct indexing exactly and
 equals `K_lag_nt256_2d.h5` restricted to the 175 sensors to 4.5e-13; `obs` and `b` (2-D and flat)
 are exact. Note the flat AutInv `GFqs_prior_4.h5` is **QoI-major** (`mat[q·N + sensor·Nt + t]`),
-the transpose of `GFqs_prior_4_2d.h5`. The `p2o` subcommand has not been run on a real tree.
+the transpose of `GFqs_prior_4_2d.h5`.
+
+End-to-end AutInv check (2026-11-30, `$O/jobs/{trunc_autinv_nt256,map_nt256}.sbatch`): `p2o`, `k` and
+`obs` truncation of the 175-sensor Lagrangian inputs to 256 steps (`$O/autinv_nt256/`), then
+`compute_map_mp` with the untruncated `p2q_reindex` (QoI window 420): QoI error 0.5071683 noisy /
+0.4829905 clean, identical to the CPU prediction of `velocity_sweep.py --nt-obs 256` to 7 digits.
+24 nodes of 40 GB GPUs, 7.5 min for both runs.
 
 ## 3. Velocity channels without the 4× memory blow-up
 
@@ -124,14 +143,35 @@ Goal-greedy order (positions in the 175 list): `$O/vel_set_goalA20.txt`; full da
 `$O/velocity_sweep_1e4_nt420.json`. AutInv runs: `outdir-lagrangian_sparse_velocity/` (36 nodes of
 40 GB GPUs, 6.5 min per run; previously 128 nodes).
 
+### Sparse velocity with a 256 s observation window (uniform 175 sensors, QoI window 420 s)
+
+| velocity channels | goal-greedy qerr / qvar | D-greedy | geographic | random mean | oracle qerr |
+|---|---|---|---|---|---|
+| 0 | 0.507 / 0.537 | | | | |
+| 1 | 0.505 / 0.511 | 0.512 / 0.526 | 0.510 / 0.531 | 0.503 / 0.527 | 0.474 |
+| 5 | 0.480 / 0.440 | 0.472 / 0.486 | 0.509 / 0.495 | 0.477 / 0.491 | 0.373 |
+| 10 | 0.387 / 0.366 | 0.480 / 0.461 | 0.544 / 0.457 | 0.470 / 0.452 | 0.318 |
+| 20 | 0.376 / 0.274 | 0.455 / 0.428 | 0.520 / 0.397 | 0.446 / 0.401 | 0.277 |
+| 40 | 0.325 / 0.244 | 0.420 / 0.354 | 0.443 / 0.306 | 0.417 / 0.333 | |
+| 175 | 0.284 / 0.222 | | | | |
+
+Noisy data from the 175-sensor file (the 0-channel row is the case reproduced by AutInv). With only
+256 s of data the velocity channels buy less: all 175 give 0.284 (0.161 at 420 s) and 20 goal-placed
+channels 0.376 (0.184 at 420 s), so the "20 channels ≈ all channels" result does not carry over to the
+short window; goal-oriented placement still beats D-optimal, geographic and random placement at every
+size from 10 up. Data: `$O/velocity_sweep_1e4_nt256.json`.
+
 ### OED on Lagrangian operators (600 candidates, budget 175)
 
 | window | velocity at evaluation | design | logdet | f_goal | qvar | qerr noisy / clean |
 |---|---|---|---|---|---|---|
 | 420 s | – | uniform 175 | 534018 | 23918 | 0.316 | 0.451 / 0.465 |
 | 420 s | – | D-opt (Lagrangian, 420 s) | 573709 | 16644 | 0.346 | 0.606 / 0.592 |
-| 420 s | – | D-opt (Eulerian, 2025 design) | 573604 | 16640 | 0.345 | 0.610 / 0.595 |
-| 420 s | – | goal (Eulerian, 2025 design) | 521275 | 26856 | 0.289 | 0.572 / 0.536 |
+| 420 s | – | D-opt (Eulerian, rebuilt-K design) | 573698 | 16638 | 0.346 | 0.608 / 0.594 |
+| 420 s | – | goal D (Eulerian, rebuilt-K design) | 521881 | 26867 | 0.290 | 0.578 / 0.547 |
+| 420 s | – | goal A (Eulerian, rebuilt-K design) | 525102 | 26614 | 0.267 | 0.539 / 0.495 |
+| 420 s | – | D-opt (Eulerian, pre-rebuild `oed/checkpoint-175.txt`) | 573604 | 16640 | 0.345 | 0.610 / 0.595 |
+| 420 s | – | goal D (Eulerian, pre-rebuild `oed/checkpoint_goal-175.txt`) | 521275 | 26856 | 0.289 | 0.572 / 0.536 |
 | 420 s | – | goal (Lagrangian, 420 s) | 520338 | 26872 | 0.292 | 0.600 / 0.559 |
 | 420 s | – | goal (Lagrangian, 256 s design) | 522014 | 26874 | 0.293 | 0.591 / 0.563 |
 | 420 s | V10 | uniform 175 | 542779 | 28448 | 0.127 | 0.356 / 0.356 |
@@ -139,10 +179,16 @@ Goal-greedy order (positions in the 175 list): `$O/vel_set_goalA20.txt`; full da
 | 420 s | V10 | D-opt conditioned on V10 (Schur) | 585117 | 22555 | 0.195 | 0.460 / 0.456 |
 | 420 s | V20 | uniform 175 | 551532 | 33005 | 0.030 | 0.182 / 0.176 |
 | 420 s | V20 | goal (Lagrangian, 420 s; pressure-only selection) | 535348 | 34314 | 0.029 | 0.171 / 0.165 |
+| 420 s | V20 | D-opt (Eulerian, rebuilt-K design) | 595222 | 28459 | 0.077 | 0.354 / 0.345 |
+| 420 s | V20 | goal D (Eulerian, rebuilt-K design) | 536878 | 34328 | 0.028 | 0.175 / 0.171 |
+| 420 s | V20 | goal A (Eulerian, rebuilt-K design) | 540170 | 34121 | 0.027 | 0.189 / 0.181 |
 | 256 s | – | uniform 175 | 310923 | 15948 | 0.537 | 0.497 / 0.483 |
 | 256 s | – | D-opt (Lagrangian, 256 s) | 333805 | 10571 | 0.536 | 0.628 / 0.626 |
 | 256 s | – | goal (Lagrangian, 256 s obs / 420 s QoI) | 302784 | 17975 | 0.513 | 0.549 / 0.536 |
-| 256 s | – | goal (Eulerian, 2025 design) | 302423 | 17929 | 0.509 | 0.574 / 0.555 |
+| 256 s | – | D-opt (Eulerian, rebuilt-K design) | 333554 | 10733 | 0.535 | 0.609 / 0.609 |
+| 256 s | – | goal D (Eulerian, rebuilt-K design) | 302711 | 17937 | 0.508 | 0.565 / 0.555 |
+| 256 s | – | goal A (Eulerian, rebuilt-K design) | 305128 | 17732 | 0.488 | 0.502 / 0.475 |
+| 256 s | – | goal D (Eulerian, pre-rebuild design) | 302423 | 17929 | 0.509 | 0.574 / 0.555 |
 | 256 s | – | goal A-opt (Lagrangian, 256 s obs / 420 s QoI) | 312030 | 16408 | 0.458 | 0.643 / 0.620 |
 | 256 s | V10 | uniform 175 | 316004 | 18741 | 0.379 | 0.441 / 0.420 |
 | 256 s | V10 | goal (pressure-only selection) | 307086 | 20288 | 0.364 | 0.381 / 0.354 |
@@ -155,6 +201,9 @@ Goal-greedy order (positions in the 175 list): `$O/vel_set_goalA20.txt`; full da
 | 256 s | V20 | D-opt (pressure-only selection) | 347053 | 18358 | 0.286 | 0.455 / 0.459 |
 | 256 s | V20 | D-opt conditioned on V20 (Schur) | 347814 | 17871 | 0.292 | 0.412 / 0.409 |
 | 256 s | V20 | goal A-opt (pressure-only selection) | 321636 | 21680 | 0.258 | 0.390 / 0.376 |
+| 256 s | V20 | D-opt (Eulerian, rebuilt-K design) | 346692 | 18448 | 0.285 | 0.448 / 0.455 |
+| 256 s | V20 | goal D (Eulerian, rebuilt-K design) | 311385 | 22580 | 0.263 | 0.311 / 0.313 |
+| 256 s | V20 | goal A (Eulerian, rebuilt-K design) | 313855 | 22400 | 0.259 | 0.369 / 0.358 |
 
 V10 / V20 = first 10 / 20 goal-greedy velocity channels. Consistency checks: selection objectives
 (fp32) agree with the independent fp64 evaluation — D-opt 256 s 333808 vs 333805; goal 256 s 17986
@@ -175,3 +224,39 @@ each objective by < 1 % relative to pressure-only selection. (vi) Goal A-optimal
 Cost notes: goal selection at 420 s needs 80 GB GPUs beyond ~130 sensors (GPU peak 46 GB at 131,
 67 GB at 175); the last 45 sensors took 91 min on 8 `hbm80g` nodes (the first 130: 43 min on 16
 plain nodes). The 256 s goal selections run to 175 in ~80 min on 8 plain nodes.
+
+"Rebuilt-K design" = `designs/rebuilt_175/{regular_dopt,qoi_dopt,qoi_aopt}_175.txt`. The pre-rebuild
+checkpoints in `files/oed/` share 172 (D) and 147 (goal) of 175 sensors with them. (vii) Designs
+selected on **Eulerian** operators are nearly as good on the Lagrangian problem as designs selected on
+Lagrangian operators (`f_goal` 26867 vs 26872 at 420 s; 34328 vs 34314 with V20), so the pressure
+type matters far less for *where* to put sensors than for how well they then work. (viii) The Eulerian
+goal A-optimal design has the lowest clean error of the pressure-only designs on the Lagrangian problem.
+
+### Eulerian operators and agreement with earlier AutInv runs (420 s, `eval_design.py --eulerian`)
+
+| design | logdet | f_goal | qvar | qerr noisy / clean | earlier AutInv run (clean) |
+|---|---|---|---|---|---|
+| uniform 175 | 534115 | 24149 | 0.023 | 0.2217 / 0.2157 | 0.2217415 / 0.2157049 (`outdir-Fm_true_175_sensors{_noisy,}`) |
+| D-opt, rebuilt K | 573381 | 16757 | 0.092 | 0.337 / 0.319 | |
+| D-opt, pre-rebuild | 573304 | 16759 | 0.092 | 0.336 / 0.3189 | 0.3188688 (`outdir-Fm_true_oed`) |
+| goal D, rebuilt K | 521763 | 27104 | 0.018 | 0.199 / 0.195 | |
+| goal D, pre-rebuild | 521195 | 27094 | 0.018 | 0.196 / 0.1908 | 0.1908278 (`outdir-Fm_true_oed_qoi`) |
+| goal A, rebuilt K | 525030 | 26850 | 0.017 | 0.199 / 0.196 | |
+
+The Eulerian evaluator reproduces three earlier AutInv runs to the printed digits (noisy numbers for
+the OED designs differ because those runs used their own noisy data files). Under Eulerian pressure
+the goal designs do beat the uniform grid on the realised QoI error (0.195 vs 0.216 clean), unlike
+under Lagrangian pressure without velocity. Other cross-checks from the earlier logs (scale 1e4):
+Lagrangian 175 0.4963795 / 0.4651847 and Lagrangian 175 + 175 velocity 0.1608888 / 0.1575279 are
+reproduced by `velocity_sweep.py`; the 600-sensor runs (Eulerian 0.1857762 / 0.1818549, Lagrangian
+0.4056815 / 0.3693532) are too large for the CPU evaluator and serve as AutInv regression targets.
+
+## Running an experiment from a config
+
+`python ../oed_run.py ../configs/<name>.yaml [--emit | --submit | --run STAGE]` resolves one config
+(criterion A/D, goal-oriented or standard, Eulerian/Lagrangian pressure, observation window, velocity
+channels and whether the selection is conditioned on them) into the build / select / evaluate stages
+used above; see `../configs/README.md`. Driver check (2026-11-30, 4 interactive `gpu&hbm80g` nodes,
+first 25 sensors on the rebuilt K): standard D reproduces `regular_dopt_175.txt` exactly; goal D
+matches `qoi_dopt_175.txt` for 13 sensors and then takes the other side of the step-14 near-tie
+(414 before 106), which is the better step in fp64 (`f_goal` 10792 vs 10771; 15692 vs 15579 at 25).
