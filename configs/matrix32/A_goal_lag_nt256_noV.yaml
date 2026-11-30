@@ -1,0 +1,9 @@
+# A_goal_lag_nt256_noV: A-optimal, goal-oriented, lagrangian pressure, 256 s observation window, pressure only
+criterion: A
+goal_oriented: true
+pressure: lagrangian
+obs_window_steps: 256
+velocity:
+  paired: false
+budget: 100
+r_sq: 1.0e4

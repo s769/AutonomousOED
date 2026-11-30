@@ -1,0 +1,9 @@
+# D_std_lag_nt256_VP: D-optimal, standard, lagrangian pressure, 256 s observation window, pressure + velocity at every sensor
+criterion: D
+goal_oriented: false
+pressure: lagrangian
+obs_window_steps: 256
+velocity:
+  paired: true
+budget: 100
+r_sq: 1.0e4

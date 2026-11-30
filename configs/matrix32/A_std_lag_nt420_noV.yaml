@@ -1,0 +1,9 @@
+# A_std_lag_nt420_noV: A-optimal, standard, lagrangian pressure, 420 s observation window, pressure only
+criterion: A
+goal_oriented: false
+pressure: lagrangian
+obs_window_steps: null
+velocity:
+  paired: false
+budget: 100
+r_sq: 1.0e4

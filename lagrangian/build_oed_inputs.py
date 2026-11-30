@@ -173,7 +173,7 @@ def work(i):
             blk = h["mat"][(i * NT) * N:(i * NT + nt) * N]
     blk = blk.reshape(nt, NS, NT)[:, :, :nt]
     if args.paired:  # numpy indexing only, so it is safe in the forked workers
-        blk = lc.paired_row_block(blk, a_x, gamma, i, nt).astype(args.dtype, copy=False)
+        blk = lc.paired_row_block(blk.astype(args.dtype, copy=False), a_x, gamma, i, nt)
     blk = blk.reshape(bs, NS * bs)
     # NOTE: no BLAS in the forked workers (OpenBLAS threads hang after fork once the parent
     # has used them); the velocity downdate is applied in the parent.

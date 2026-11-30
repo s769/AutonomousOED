@@ -1,0 +1,9 @@
+# A_goal_eul_nt420_VP: A-optimal, goal-oriented, eulerian pressure, 420 s observation window, pressure + velocity at every sensor
+criterion: A
+goal_oriented: true
+pressure: eulerian
+obs_window_steps: null
+velocity:
+  paired: true
+budget: 64
+r_sq: 1.0e4

@@ -1,0 +1,9 @@
+# D_std_eul_nt420_VP: D-optimal, standard, eulerian pressure, 420 s observation window, pressure + velocity at every sensor
+criterion: D
+goal_oriented: false
+pressure: eulerian
+obs_window_steps: null
+velocity:
+  paired: true
+budget: 64
+r_sq: 1.0e4

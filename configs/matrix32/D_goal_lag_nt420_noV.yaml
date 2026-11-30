@@ -1,0 +1,9 @@
+# D_goal_lag_nt420_noV: D-optimal, goal-oriented, lagrangian pressure, 420 s observation window, pressure only
+criterion: D
+goal_oriented: true
+pressure: lagrangian
+obs_window_steps: null
+velocity:
+  paired: false
+budget: 100
+r_sq: 1.0e4

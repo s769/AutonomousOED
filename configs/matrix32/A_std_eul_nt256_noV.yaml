@@ -1,0 +1,9 @@
+# A_std_eul_nt256_noV: A-optimal, standard, eulerian pressure, 256 s observation window, pressure only
+criterion: A
+goal_oriented: false
+pressure: eulerian
+obs_window_steps: 256
+velocity:
+  paired: false
+budget: 100
+r_sq: 1.0e4

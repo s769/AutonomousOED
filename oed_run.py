@@ -237,7 +237,7 @@ def resolve(user_cfg, exists=os.path.exists):
         "pressure": cfg["pressure"], "nt_obs": nt, "forward_prediction": nt < NT_FULL,
         "velocity_paired": paired, "velocity_channels": vel, "selection_conditioned_on_velocity": conditioned,
         "native_eulerian_inputs": native, "K": K, "B": B, "A_inv": Ainv, "W": W if objective == "aoptimal" else None,
-        "block_rows": block, "design": design,
+        "block_rows": block, "budget": int(cfg["budget"]), "design": design,
         "eval_json": f"{out}/eval_{name}.json", "out": out,
         "gpu_factor_gb": round(factor_gb, 1), "gpu_peak_gb_estimate": round(peak_gb, 1),
         "constraint": constraint, "commands": {"build": build, "select": select, "evaluate": ev},
@@ -268,11 +268,21 @@ NN=${{SLURM_NNODES:-{nodes}}}
 """
 
 
+def design_rows(path):
+    try:
+        with open(path) as f:
+            return sum(1 for line in f if line.strip())
+    except OSError:
+        return 0
+
+
 def stage_body(plan, stage):
     """Shell lines that run one stage inside an allocation (None if the stage has nothing to do)."""
     cmd = plan["commands"][stage]
     if cmd is None:
         return None
+    if stage == "select" and design_rows(plan["design"]) >= plan["budget"]:
+        return None  # the checkpoint already holds a design of the requested size
     if stage == "select":
         env = GPU_ENV.format(conda=plan["conda_prefix"], repo=REPO, ckpt=shlex.quote(plan["design"]),
                              designs=shlex.quote(os.path.dirname(plan["design"])), nodes=plan["slurm"]["nodes"])
@@ -326,7 +336,7 @@ def main(argv=None):
     for stage in stages:
         text = sbatch_script(plan, stage)
         if text is None:
-            print(f"# stage {stage}: inputs exist, nothing to do")
+            print(f"# stage {stage}: outputs exist, nothing to do")
             continue
         path = f"{plan['out']}/jobs/oed_{plan['name']}_{stage}.sbatch"
         with open(path, "w") as f:
