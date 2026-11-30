@@ -280,7 +280,8 @@ class H5Problem(Problem):
         super().register(c)
 
     def _to_dev(self, arr):
-        return torch.from_numpy(np.ascontiguousarray(arr)).to(self.device)
+        out = torch.from_numpy(np.ascontiguousarray(arr))
+        return out.to(self.device) if self.device.type != "cpu" else out.clone()
 
     def _cross(self, d, cache, c):
         nt, k = self.nt, len(self.sel)
@@ -294,7 +295,8 @@ class H5Problem(Problem):
         else:
             for j, sj in enumerate(self.sel):
                 st[j] = d[sj * nt : (sj + 1) * nt, c * nt : (c + 1) * nt]
-        return torch.from_numpy(st).to(self.device)
+        out = torch.from_numpy(st)  # the staging buffer is reused: never hand out an alias of it
+        return out.to(self.device) if self.device.type != "cpu" else out.clone()
 
     def _diag(self, d, cache, c):
         nt = self.nt
@@ -341,8 +343,11 @@ class H5Problem(Problem):
 class GreedyState:
     """Retained operators for the selected set S, candidate scoring and the append update.
 
-    ``value`` is the objective of S recomputed from the retained state after every refresh;
-    ``score(c)`` returns the objective of S + [c] (``value`` + gain), -inf if a block is not PD.
+    ``value`` is the objective of S recomputed from the retained state after every refresh.
+    ``score(c)`` returns the objective of S + [c] as ``base`` + gain (-inf if a block is not PD), where
+    ``base`` is the objective of S: ``value`` unless the caller sets it to the accepted score of the
+    last pick.  The drivers do that, so reported values are sums of per-step gains (whose small
+    matrices are fp64) rather than functions of the fp32 factor; in fp64 the two agree to round-off.
     """
 
     def __init__(self, prob, objective, velocity="paired", dtype=torch.float32):
@@ -452,7 +457,7 @@ class GreedyState:
                 self.g_all = (g2t - G2lam) / self.lamcc  # new column of G2 = Lam^-1 Gamma2 Lam^-T
                 self.gcc_all = (p.gamma2.diagonal() - 2.0 * (self.lam_all * g2t).sum(0)
                                 + (self.lam_all * G2lam).sum(0)) / self.lamcc ** 2
-        self.value = self._value()
+        self.value = self.base = self._value()
 
     def _value(self):
         s, nt = self.s, self.nt
@@ -565,7 +570,7 @@ class GreedyState:
             else:
                 Rc = M0
             gain = float(torch.cholesky_solve(Rc, Lkc).diagonal().sum())
-        val = self.value + gain
+        val = self.base + gain
         return val if math.isfinite(val) else NEG_INF
 
     # -- append the selected sensor -----------------------------------------------------------
@@ -698,6 +703,7 @@ def greedy(state, budget, candidates=None, exclude=(), on_step=None):
         if best_c < 0:
             break
         state.append(best_c)
+        state.base = best
         out_s.append(best_c)
         out_v.append(best)
         if on_step is not None:
@@ -889,6 +895,7 @@ def main(argv=None):
                 vals = [state.value] * len(S0)
             print(f"Rebuilt the retained state for {len(S0)} sensors in {time.time() - t0:.1f}s: objective "
                   f"{state.value:.10e} (checkpoint {vals[-1]:.10e})", flush=True)
+        state.base = bcast(vals[-1] if rank == 0 else None)  # continue from the checkpointed value
     n_start = len(S0)
     S = list(S0)
     steps = []
@@ -921,13 +928,14 @@ def main(argv=None):
                 if rank == 0:
                     print("No valid candidate found.", flush=True)
                 break
-            prev = state.value
+            prev = state.base
             S.append(best_c)
             if rank == 0:
                 vals.append(best)
                 save()  # before the state update, so a failed update cannot lose the pick
             t1 = time.time()
             state.append(best_c)
+            state.base = best
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
             t_upd = time.time() - t1
