@@ -141,6 +141,14 @@ the small lag tensors `u`, `wq`, and scores a candidate as one bordered block of
 | `eval_design.py` | fp64 evaluation of any design: logdet, goal objective, QoI variance, QoI MAP error |
 | `VELOCITY_SCHUR.md` | math of the paired-velocity / standard-A selection in `../select_velocity.py`, validation, cost |
 | `$O/jobs/run_select.sh` | selection launcher (`h5torch-mpi-cu13` env, auto-resume) |
+| `build_gram.py` | exact `M = G G^*` (and `K = F G^*` blocks) from adjoint-vector trees on GPUs; `validate` / `create` / `run` / `assemble-velocity` / `check`; jobs `$O/jobs/gram_*.sbatch` |
+| `build_m_inputs.py` | derived M files: `--nt-obs`, `--lagrangian` (a -> a2, Gamma_red -> gamma2); `--check-k` re-verifies the relation on K |
+| `reduced_prior.py --full-output --gram-output` | full prior columns `Gamma e_x` at the 600 sensors and `gamma2 = rstar^T rstar` |
+| `check_rstar.py` | rstar(600) vs rstar(175), gamma2, Gamma_red cross-checks |
+
+`M[(i,t),(j,t')] = sum_{tau<=min(t,t')} <g_i(t-tau), g_j(t'-tau)>`, `g_i(a) = vec_i[n*420 + a]` over mesh nodes n (no time
+reversal); verified by reproducing 16 blocks of `K_prior_4_2d_rebuilt.h5` (F = `p2o_reindex`, G = `p2o_prior_4_reindex`)
+to 4.4e-14 relative.
 
 ## Results (2026-11-29, `r_sq` = scale = 1e4, noisy data unless stated)
 
