@@ -119,3 +119,59 @@ def read_2d_blocks(path, sensors, nt_file, nt_use=None, dset="K_matrix", order="
             for b, j in enumerate(sensors):
                 out[a * nt:(a + 1) * nt, b * nt:(b + 1) * nt] = row[:, j * nt_file:j * nt_file + nt]
     return out
+
+
+# ---------------------------------------------------------------------------------------------
+# Paired velocity channels (one velocity channel at every pressure sensor) and standard
+# A-optimality (control-point quadrature of the parameter-space trace).
+#   gamma_red_600_sensors.npz : gamma[i, j]  = Gamma at the 600 sensor nodes
+#   control_600_sensors.npz   : c_tensor[i, k, lag] = cov(pressure_i(t'+lag), m(x_k, t')),
+#                               gamma_sc[i, k] = Gamma(sensor_i, x_k), gamma_cc_diag[k] = Gamma(x_k, x_k)
+# Control "QoI" theta_(k,tau) = m(x_k, tau) for control nodes x_k (area-uniform sample) and
+# parameter times tau in range(0, nt_obs, stride).  W[(row), (k, tau)] = cov(row, theta)/s.
+# ---------------------------------------------------------------------------------------------
+def load_gamma_red():
+    return np.load(OUT + "/gamma_red_600_sensors.npz")["gamma"]
+
+
+def load_control(n_control=None):
+    z = np.load(OUT + "/control_600_sensors.npz")
+    k = slice(None, n_control)
+    return {"c": z["c_tensor"][:, k, :], "gsc": z["gamma_sc"][:, k], "gcc": z["gamma_cc_diag"][k]}
+
+
+def control_taus(nt_obs, stride):
+    return np.arange(0, nt_obs, stride)
+
+
+def w_pressure_rows(c_i, nt_obs, taus):
+    """Rows of W for one pressure sensor: (nt_obs, nc*len(taus)); entry [s, (k, tau)] = c_i[k, s - tau]
+    for s >= tau, else 0.  c_i: (nc, Nt) (already Lagrangian-corrected if needed)."""
+    lag = np.arange(nt_obs)[:, None] - taus[None, :]
+    vals = np.where(lag >= 0, c_i[:, np.clip(lag, 0, c_i.shape[-1] - 1)], 0.0)  # (nc, nt_obs, ntau)
+    return vals.transpose(1, 0, 2).reshape(nt_obs, -1)
+
+
+def w_velocity_rows(gsc_i, nt_obs, taus):
+    """Rows of W for one velocity channel: entry [t, (k, tau)] = gsc_i[k] * (t == tau)."""
+    out = np.zeros((nt_obs, gsc_i.size, taus.size))
+    out[taus, :, np.arange(taus.size)] = gsc_i[None, :]
+    return out.reshape(nt_obs, -1)
+
+
+def control_prior_trace(gcc, stride, nt_param=420):
+    """sum of prior variances over the control quadrature (all parameter times, incl. tau >= nt_obs)."""
+    return float(gcc.sum()) * len(np.arange(0, nt_param, stride))
+
+
+def paired_row_block(cpp, a_x, gamma, i, nt):
+    """Row block of the paired covariance for sensor i: (2nt, NS, 2nt), sensor block = [pressure; velocity].
+    cpp: (nt, NS, nt) pressure-pressure rows; a_x[i, j, lag] = cov(pressure_i(t'+lag), velocity_j(t'));
+    gamma[i, j] = cov(velocity_i(t), velocity_j(t))."""
+    ns = cpp.shape[1]
+    out = np.empty((2 * nt, ns, 2 * nt), dtype=cpp.dtype)
+    out[:nt, :, :nt] = cpp
+    out[:nt, :, nt:] = toeplitz_lower(a_x[i, :, :], nt, nt).transpose(1, 0, 2)   # [t, j, t'] = a[i,j,t-t']
+    out[nt:, :, :nt] = toeplitz_lower(a_x[:, i, :], nt, nt).transpose(2, 0, 1)   # [t, j, s]  = a[j,i,s-t]
+    out[nt:, :, nt:] = gamma[i][None, :, None] * np.eye(nt, dtype=cpp.dtype)[:, None, :]
+    return out

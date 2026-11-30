@@ -9,17 +9,24 @@ A single YAML/JSON config says what experiment to run:
     obs_window_steps: null | N                   (N < 420: observe N steps, predict the full
                                                   420-step QoI window = forward prediction)
     velocity:
-      channels:            0 | N | [positions]   (velocity channels at sensor sites; N = first N of
-                                                  order_file; positions index the 175-sensor list)
+      paired:              true | false          (true: every sensor carries a velocity channel as
+                                                  well as its pressure channel, in selection and in
+                                                  evaluation; candidates become 2*nt-row blocks)
+      channels:            0 | N | [positions]   (a FIXED set of velocity channels at sensor sites;
+                                                  N = first N of order_file; positions index the
+                                                  175-sensor list)
       condition_selection: true | false          (true: greedy pressure selection on the Schur
                                                   complement given the channels; false: channels
                                                   are only added when the design is evaluated)
+    standard_a:       {n_control, tau_stride}    (criterion A, goal_oriented false: tr(Gamma_post)
+                                                  by quadrature over n_control area-uniform control
+                                                  nodes and every tau_stride-th parameter time)
     budget, r_sq, precision, slurm, paths        (see DEFAULTS)
 
 The driver resolves the config into three stages and either prints the plan, writes/submits
 Slurm scripts, or runs the commands in the current allocation:
 
-    build     lagrangian/build_oed_inputs.py   K / B / A_inv files (skipped when they exist, and
+    build     lagrangian/build_oed_inputs.py   K / B / A_inv / W files (skipped when they exist, and
                                                for the native Eulerian full-window case, which
                                                uses K_prior_4_2d_rebuilt.h5 directly)
     select    select_sensors.py                greedy selection (auto-resumes from its checkpoint)
@@ -53,7 +60,8 @@ DEFAULTS = {
     "goal_oriented": False,
     "pressure": "eulerian",
     "obs_window_steps": None,
-    "velocity": {"channels": 0, "order_file": None, "condition_selection": True},
+    "velocity": {"paired": False, "channels": 0, "order_file": None, "condition_selection": True},
+    "standard_a": {"n_control": 128, "tau_stride": 4},
     "budget": 175,
     "r_sq": 1.0e4,
     "precision": "single",
@@ -65,13 +73,15 @@ DEFAULTS = {
         "k_eulerian_2d": FILES + "/K_prior_4_2d_rebuilt.h5",
         "b_eulerian_2d": FILES + "/GFqs_prior_4_2d.h5",
         "a_inv": FILES + "/Kq_inv_prior4_1e4_2d.h5",  # (1e4 Gamma_q)^{-1}: valid for r_sq = 1e4 only
-        "g": None,  # parameter-space G, needed only for standard A-optimal (aoptimal)
+        "g": None,  # standard A-optimal W/G file; default <out>/W_<tag>.h5 built by the driver
         "conda_prefix": "/global/common/software/m4767/srvenkat/conda/envs/h5torch-mpi-cu13",
     },
     "slurm": {
         "account_gpu": "m5080_g", "account_cpu": "m5080",
         "qos": "premium", "constraint": None, "nodes": 8, "time": "02:00:00",
-        "cpu_qos": "regular", "cpu_time": "01:30:00",
+        # build / evaluate are CPU-only; cpu_constraint "gpu" runs them on a GPU node's CPUs
+        # (64 cores, 256 GB) when the CPU allocation is short.
+        "cpu_qos": "regular", "cpu_time": "01:30:00", "cpu_constraint": "cpu",
     },
 }
 
@@ -150,36 +160,48 @@ def resolve(user_cfg, exists=os.path.exists):
             raise ConfigError("velocity.channels has duplicates")
         vtag = "Vx" + hashlib.sha1(" ".join(map(str, vel)).encode()).hexdigest()[:6]
     conditioned = bool(vel) and bool(vc["condition_selection"])
+    paired = bool(vc["paired"])
+    if paired and vel:
+        raise ConfigError("velocity.paired and velocity.channels are mutually exclusive")
+    block = nt * (2 if paired else 1)  # rows per candidate
 
     # --- input files ---------------------------------------------------------------------
-    tag = f"{'eul' if eul else 'lag'}_nt{nt}" + (f"_{vtag}" if conditioned else "")
-    native = eul and nt == NT_FULL and not conditioned
+    tag = f"{'eul' if eul else 'lag'}_nt{nt}" + (f"_{vtag}" if conditioned else "") + ("_VP" if paired else "")
+    native = eul and nt == NT_FULL and not conditioned and not paired
     if native:
         K, B, Ainv = P["k_eulerian_2d"], P["b_eulerian_2d"], P["a_inv"]
     else:
         K, B = f"{out}/K_{tag}_2d.h5", f"{out}/B_{tag}.h5"
         Ainv = f"{out}/Ainv_{tag}.h5" if conditioned else P["a_inv"]
+    sa = cfg["standard_a"]
+    wtag = "" if (int(sa["n_control"]), int(sa["tau_stride"])) == (128, 4) else f"_c{int(sa['n_control'])}s{int(sa['tau_stride'])}"
+    W = P["g"] or f"{out}/W_{tag}{wtag}.h5"
     if "K_prior_4_2d.h5" in os.path.basename(K):
         raise ConfigError("K_prior_4_2d.h5 is corrupted; use K_prior_4_2d_rebuilt.h5")
     if objective == "qoi" and not conditioned and float(cfg["r_sq"]) != 1.0e4:
         raise ConfigError("the stock A_inv file is (1e4 Gamma_q)^{-1}; goal-oriented D needs r_sq = 1e4 "
                           "(or a velocity-conditioned build, which writes its own A_inv)")
-    if objective == "aoptimal" and not P["g"]:
-        raise ConfigError("standard A-optimal (criterion A, goal_oriented false) needs paths.g "
-                          "(parameter-space G); no such file is built by this driver")
+    if objective == "aoptimal" and conditioned:
+        raise ConfigError("standard A-optimal with selection conditioned on a fixed velocity set is not "
+                          "implemented; use velocity.paired or condition_selection: false")
 
+    # K is always needed; B only by the goal-oriented objectives; W only by standard A.
+    need_b = objective in ("qoi", "aqoi")
+    have_k = native or exists(K)
+    have_b = (not need_b) or native or (exists(B) and (not conditioned or exists(Ainv)))
+    have_w = objective != "aoptimal" or bool(P["g"]) or exists(W)
     build = None
-    if not native:
-        have_k = exists(K)
-        have_b = exists(B) and (not conditioned or exists(Ainv))
-        if not (have_k and have_b):
-            build = ["python", "build_oed_inputs.py", "--tag", tag, "--out-dir", out,
-                     "--r-sq", repr(float(cfg["r_sq"])), "--dtype", "float32"]
-            build += ["--eulerian"] if eul else []
-            build += ["--nt-obs", str(nt)] if nt != NT_FULL else []
-            build += (["--vel-set"] + [str(v) for v in vel]) if conditioned else []
-            build += ["--skip-k"] if have_k else []
-            build += ["--skip-b"] if have_b else []
+    if not (have_k and have_b and have_w):
+        build = ["python", "build_oed_inputs.py", "--tag", tag, "--out-dir", out,
+                 "--r-sq", repr(float(cfg["r_sq"])), "--dtype", "float32"]
+        build += ["--eulerian"] if eul else []
+        build += ["--nt-obs", str(nt)] if nt != NT_FULL else []
+        build += (["--vel-set"] + [str(v) for v in vel]) if conditioned else []
+        build += ["--paired"] if paired else []
+        build += ["--skip-k"] if have_k else []
+        build += ["--skip-b"] if have_b else []
+        if not have_w:
+            build += ["--w", "--n-control", str(int(sa["n_control"])), "--tau-stride", str(int(sa["tau_stride"]))]
 
     # --- selection -----------------------------------------------------------------------
     name = cfg["name"] or f"{objective}_{tag}" + (f"_eval{vtag}" if vel and not conditioned else "")
@@ -192,11 +214,12 @@ def resolve(user_cfg, exists=os.path.exists):
     elif objective == "aqoi":
         select += ["--h5_store_B", B]
     elif objective == "aoptimal":
-        select += ["--h5_store_G", P["g"]]
+        select += ["--h5_store_G", W]
 
-    # GPU memory: retained Cholesky factor (budget*nt)^2; goal objectives peak near 5 GB + 2.5x.
-    factor_gb = (int(cfg["budget"]) * nt) ** 2 * (4 if cfg["precision"] == "single" else 8) / 1e9
-    peak_gb = 5 + 2.5 * factor_gb if goal else 1 + 1.05 * factor_gb
+    # GPU memory: retained Cholesky factor (budget*block)^2; row-factor objectives (goal-oriented
+    # and A) peak near 5 GB + 2.5x the factor.
+    factor_gb = (int(cfg["budget"]) * block) ** 2 * (4 if cfg["precision"] == "single" else 8) / 1e9
+    peak_gb = 5 + 2.5 * factor_gb if objective != "doptimal" else 1 + 1.05 * factor_gb
     constraint = S["constraint"] or ("gpu&hbm80g" if peak_gb > 36 else "gpu")
 
     # --- evaluation ----------------------------------------------------------------------
@@ -205,13 +228,16 @@ def resolve(user_cfg, exists=os.path.exists):
     ev += ["--eulerian"] if eul else []
     ev += ["--nt-obs", str(nt)] if nt != NT_FULL else []
     ev += (["--vel-set"] + [str(v) for v in vel]) if vel else []
+    ev += ["--paired"] if paired else []
+    ev += ["--n-control", str(int(sa["n_control"])), "--tau-stride", str(int(sa["tau_stride"]))]
     ev += ["--design", "uniform175=uniform175"] if cfg["evaluate"]["uniform_baseline"] else []
 
     return {
         "name": name, "tag": tag, "objective": objective, "criterion": crit, "goal_oriented": goal,
         "pressure": cfg["pressure"], "nt_obs": nt, "forward_prediction": nt < NT_FULL,
-        "velocity_channels": vel, "selection_conditioned_on_velocity": conditioned,
-        "native_eulerian_inputs": native, "K": K, "B": B, "A_inv": Ainv, "design": design,
+        "velocity_paired": paired, "velocity_channels": vel, "selection_conditioned_on_velocity": conditioned,
+        "native_eulerian_inputs": native, "K": K, "B": B, "A_inv": Ainv, "W": W if objective == "aoptimal" else None,
+        "block_rows": block, "design": design,
         "eval_json": f"{out}/eval_{name}.json", "out": out,
         "gpu_factor_gb": round(factor_gb, 1), "gpu_peak_gb_estimate": round(peak_gb, 1),
         "constraint": constraint, "commands": {"build": build, "select": select, "evaluate": ev},
@@ -265,8 +291,9 @@ def sbatch_script(plan, stage):
                 f"-N {S['nodes']}", "--ntasks-per-node=4", "-c 32", "--gpus-per-task=1", "--gpu-bind=none",
                 f"-t {S['time']}", f"-o {log}"]
     else:
-        head = [f"-J {stage}_{plan['name']}", f"-A {S['account_cpu']}", f"-q {S['cpu_qos']}", "-C cpu", "-N 1",
-                f"-t {S['cpu_time']}", f"-o {log}"]
+        head = [f"-J {stage}_{plan['name']}", f"-A {S['account_cpu']}", f"-q {S['cpu_qos']}",
+                f"-C {S['cpu_constraint']}", "-N 1", f"-t {S['cpu_time']}", f"-o {log}"]
+        head += ["--gpus=0"] if "gpu" in S["cpu_constraint"] else []
     return "#!/bin/bash\n" + "".join(f"#SBATCH {h}\n" for h in head) + "set -euo pipefail\n" + body
 
 

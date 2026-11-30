@@ -13,6 +13,13 @@ Three independent options, all applied while streaming the AutInv flat K once:
                    exactly the memory footprint of a pressure-only run.
   --eulerian       use the Eulerian K / a_tensor instead of the Lagrangian ones
 
+  --paired         every candidate carries a velocity channel as well as its pressure channel.
+                   The sensor block becomes [pressure (nt rows); velocity (nt rows)], so the files have
+                   block size 2*nt and select_sensors runs on them unchanged (it takes the block size
+                   from the K chunk shape).  C_pv is Toeplitz in the a_tensor, C_vv = Gamma_red x I.
+  --w              also write W for standard (parameter-space) A-optimality: the control-point
+                   quadrature of G G^* (see build_control_tensors.py); f_A = tr[K_S^-1 W_S W_S^T].
+
 Velocity channels are given as positions in the 175-sensor list (subsample_idx_175.csv).
 The baked-in r_sq is stored as attr ``r_sq_baked`` on velocity-conditioned files.
 """
@@ -36,6 +43,10 @@ ap.add_argument("--workers", type=int, default=24)
 ap.add_argument("--dtype", default="float32")
 ap.add_argument("--skip-k", action="store_true")
 ap.add_argument("--skip-b", action="store_true")
+ap.add_argument("--paired", action="store_true", help="velocity channel at every candidate (block size 2*nt)")
+ap.add_argument("--w", action="store_true", help="write W_<tag>.h5 for standard A-optimality")
+ap.add_argument("--n-control", type=int, default=128, help="control nodes used for W (first n of control_idx)")
+ap.add_argument("--tau-stride", type=int, default=4, help="parameter-time stride of the control quadrature")
 args = ap.parse_args()
 
 if args.eulerian and args.k_2d is None:
@@ -53,6 +64,15 @@ def log(*a):
     print(f"[{time.time() - t00:7.1f}s]", *a, flush=True)
 
 
+if args.paired and args.vel_set:
+    raise SystemExit("--paired and --vel-set are mutually exclusive")
+bs = nt * (2 if args.paired else 1)  # rows per candidate
+gamma = a_x = None
+if args.paired:
+    gamma = lc.load_gamma_red()
+    a_x = np.load(lc.FILES + "/a_tensor_600_sensors.npz")["a_tensor"]
+    if not args.eulerian:
+        a_x = a_x - lc.rho_g() * gamma[:, :, None]
 pos = np.loadtxt(lc.POS175, dtype=int)
 aq = np.load(lc.OUT + "/aq_tensor_600_sensors.npz")["aq_tensor"]  # (21, 600, 420)
 U = None
@@ -95,9 +115,14 @@ if not args.skip_b:
         B -= lc.lagrangian_b_correction(aq, np.arange(NS), nt_obs=nt)
     if U is not None:
         B -= U @ Wt
+    if args.paired:
+        Bv = lc.qv_block_matrix(aq, np.arange(NS), nt_obs=nt)
+        B = np.concatenate([B.reshape(NS, nt, nq_tot).astype(np.float32), Bv.reshape(NS, nt, nq_tot).astype(np.float32)],
+                           axis=1).reshape(NS * bs, nq_tot)
+        del Bv
     with h5py.File(f"{args.out_dir}/B_{args.tag}.h5", "w") as h:
-        d = h.create_dataset("B", data=B, chunks=(nt, NT))
-        d.attrs.update(n_obs=NS, obs_steps=nt, n_qoi=nq_tot // NT, qoi_steps=NT, lagrangian=int(not args.eulerian), vel_set=np.asarray(args.vel_set, dtype=np.int64))
+        d = h.create_dataset("B", data=B, chunks=(bs, NT))
+        d.attrs.update(paired=int(args.paired), n_obs=NS, obs_steps=nt, n_qoi=nq_tot // NT, qoi_steps=NT, lagrangian=int(not args.eulerian), vel_set=np.asarray(args.vel_set, dtype=np.int64))
     log("wrote B", B.shape)
     del B
     if Wt is not None:
@@ -113,6 +138,28 @@ if not args.skip_b:
             d = h.create_dataset("A_inv", data=Ainv, chunks=(NT, NT))
             d.attrs.update(r_sq_baked=s, vel_set=np.asarray(args.vel_set, dtype=np.int64))
 
+# ---------------- W (standard A-optimality) ----------------
+if args.w:
+    ctl = lc.load_control(args.n_control)
+    taus = lc.control_taus(nt, args.tau_stride)
+    c_x = ctl["c"] if args.eulerian else ctl["c"] - lc.rho_g() * ctl["gsc"][:, :, None]
+    ncols = c_x.shape[1] * taus.size
+    log(f"building W: {NS * bs} x {ncols} ({c_x.shape[1]} control nodes x {taus.size} parameter times)")
+    with h5py.File(f"{args.out_dir}/W_{args.tag}.h5", "w") as h:
+        d = h.create_dataset("G", shape=(NS * bs, ncols), dtype="float32")
+        d.attrs.update(n_obs=NS, obs_steps=nt, paired=int(args.paired), lagrangian=int(not args.eulerian),
+                       n_control=c_x.shape[1], tau_stride=args.tau_stride,
+                       prior_trace=lc.control_prior_trace(ctl["gcc"], args.tau_stride, NT))
+        step = 20
+        for i0 in range(0, NS, step):
+            rows = []
+            for i in range(i0, min(NS, i0 + step)):
+                rows.append(lc.w_pressure_rows(c_x[i], nt, taus))
+                if args.paired:
+                    rows.append(lc.w_velocity_rows(ctl["gsc"][i], nt, taus))
+            d[i0 * bs:min(NS, i0 + step) * bs] = np.concatenate(rows).astype(np.float32)
+    log("wrote W")
+
 # ---------------- K ----------------
 if args.skip_k:
     raise SystemExit
@@ -124,7 +171,10 @@ def work(i):
             blk = h["K_matrix"][i * NT:i * NT + nt, :]
         else:
             blk = h["mat"][(i * NT) * N:(i * NT + nt) * N]
-    blk = blk.reshape(nt, NS, NT)[:, :, :nt].reshape(nt, NS * nt)
+    blk = blk.reshape(nt, NS, NT)[:, :, :nt]
+    if args.paired:  # numpy indexing only, so it is safe in the forked workers
+        blk = lc.paired_row_block(blk, a_x, gamma, i, nt).astype(args.dtype, copy=False)
+    blk = blk.reshape(bs, NS * bs)
     # NOTE: no BLAS in the forked workers (OpenBLAS threads hang after fork once the parent
     # has used them); the velocity downdate is applied in the parent.
     return i, blk
@@ -139,13 +189,15 @@ out = f"{args.out_dir}/K_{args.tag}_2d.h5"
 UT = None if U is None else np.ascontiguousarray(U.T)
 log("writing", out)
 with h5py.File(out, "w") as h, mp.get_context("fork").Pool(args.workers) as pool:
-    d = h.create_dataset("K_matrix", shape=(NS * nt, NS * nt), dtype=args.dtype, chunks=(nt, nt))
-    d.attrs.update(n_obs=NS, obs_steps=nt, reindex=1, factorized=0, prior_scale=1.0, noise_added=0,
+    d = h.create_dataset("K_matrix", shape=(NS * bs, NS * bs), dtype=args.dtype, chunks=(bs, bs))
+    d.attrs.update(paired=int(args.paired), n_obs=NS, obs_steps=nt, reindex=1, factorized=0, prior_scale=1.0, noise_added=0,
                    source=K_SRC, lagrangian=int(not args.eulerian), vel_set=np.asarray(args.vel_set, dtype=np.int64), r_sq_baked=(s if args.vel_set else 0.0))
-    for c, (i, blk) in enumerate(pool.imap(work, range(NS), chunksize=1)):
-        if U is not None:
-            blk = blk - U[i * nt:(i + 1) * nt] @ UT
-        d[i * nt:(i + 1) * nt, :] = blk.astype(args.dtype, copy=False)
-        if c % 50 == 0:
-            log(f"  row block {c}/{NS}")
+    # batches bound the number of finished row blocks waiting in the parent (1.7 GB each when paired)
+    for b0 in range(0, NS, args.workers):
+        for i, blk in pool.map(work, range(b0, min(NS, b0 + args.workers)), chunksize=1):
+            if U is not None:
+                blk = blk - U[i * nt:(i + 1) * nt] @ UT
+            d[i * bs:(i + 1) * bs, :] = blk.astype(args.dtype, copy=False)
+        if (b0 // args.workers) % 4 == 0:
+            log(f"  row block {b0}/{NS}")
 log("done")

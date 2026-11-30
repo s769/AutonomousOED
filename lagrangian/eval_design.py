@@ -11,6 +11,9 @@ nt_obs < 420, form the joint data-space Hessian K = I + s C and report
   * f_goal = -logdet(I - (s Gamma_q)^{-1} H^T K^{-1} H),  H = s B     (goal-oriented D)
   * QoI posterior variance fraction  tr(Gamma_q,post)/tr(Gamma_q)
   * relative QoI MAP error ||q_true - q_map|| / ||q_true|| for noisy and clean data
+  * f_A = tr[K^{-1} W W^T] and the parameter posterior variance fraction over the control-point
+    quadrature (standard A-optimality; needs control_600_sensors.npz)
+--paired adds a velocity channel at every sensor of the design (instead of a fixed --vel-set).
 QoI window is always the full 420 s; B keeps all QoI columns.
 Matches AutInv compute_map_mp (q_map = s B^T K^{-1} d) -- validated on the 175 set.
 """
@@ -26,6 +29,10 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--design", action="append", required=True,
                 help="name=path[:k]  (first column = sensor ids, first k rows) or name=uniform175")
 ap.add_argument("--vel-set", type=int, nargs="*", default=[])
+ap.add_argument("--paired", action="store_true", help="velocity channel at every sensor of each design")
+ap.add_argument("--n-control", type=int, default=128)
+ap.add_argument("--tau-stride", type=int, default=4)
+ap.add_argument("--no-w", action="store_true", help="skip the standard-A (control-point) metrics")
 ap.add_argument("--nt-obs", type=int, default=None)
 ap.add_argument("--scale", type=float, default=1e4)
 ap.add_argument("--eulerian", action="store_true", help="Eulerian pressure (rebuilt 2-D K, no Lagrangian corrections)")
@@ -60,6 +67,18 @@ with h5py.File(lc.FILES + "/Kq_prior_4.h5", "r") as h:
     Gq = h["mat"][:].reshape(nq, nq)
 with h5py.File(lc.FILES + "/Kq_inv_prior4_1e4_2d.h5", "r") as h:
     Ainv = h["K_matrix"][:] * (1e4 / s)  # stored as (1e4 Gamma_q)^{-1}
+if args.paired and len(Vset):
+    raise SystemExit("--paired and --vel-set are mutually exclusive")
+import os
+ctl = None
+if not args.no_w and os.path.exists(lc.OUT + "/control_600_sensors.npz"):
+    ctl = lc.load_control(args.n_control)
+    taus = lc.control_taus(nt, args.tau_stride)
+    c_x = ctl["c"] if args.eulerian else ctl["c"] - lc.rho_g() * ctl["gsc"][:, :, None]
+    w_prior = lc.control_prior_trace(ctl["gcc"], args.tau_stride, NT)
+if args.paired:
+    gamma600 = lc.load_gamma_red()
+    a_full = np.load(lc.FILES + "/a_tensor_600_sensors.npz")["a_tensor"]
 if len(Vset):
     a600 = np.load(lc.FILES + "/a_tensor_600_sensors.npz")["a_tensor"][:, pos[Vset], :]
     idx600 = np.loadtxt(lc.IDX600, dtype=np.int64)
@@ -83,7 +102,15 @@ def read_row(i):
 
 def evaluate(name, S):
     S = np.asarray(S, dtype=int)
-    k, kv = len(S), len(Vset)
+    if args.paired:  # velocity channels at the design's own sensors
+        vids = S
+        a_v = a_full[:, S, :] if args.eulerian else a_full[:, S, :] - lc.rho_g() * gamma600[:, S][:, :, None]
+        g_vv = gamma600[np.ix_(S, S)]
+    elif len(Vset):
+        vids, a_v, g_vv = pos[Vset], a600, gVV
+    else:
+        vids = np.zeros(0, dtype=int)
+    k, kv = len(S), len(vids)
     n = (k + kv) * nt
     K = np.empty((n, n), order="F")
     with mp.get_context("fork").Pool(args.workers) as pool:
@@ -99,18 +126,18 @@ def evaluate(name, S):
     rows_p = (S[:, None] * NT + np.arange(nt)[None, :]).reshape(-1)
     d = {key: dp_all[key][rows_p] for key in dp_all}
     if kv:
-        Cpv = lc.pv_block_matrix(a600, S, np.arange(kv), nt_obs=nt)
+        Cpv = lc.pv_block_matrix(a_v, S, np.arange(kv), nt_obs=nt)
         K[:k * nt, k * nt:] = Cpv
         K[k * nt:, :k * nt] = Cpv.T
-        K[k * nt:, k * nt:] = np.kron(gVV, np.eye(nt))
-        B[k * nt:] = lc.qv_block_matrix(aq[:, pos, :], Vset, nt_obs=nt)
-        rows_v = (pos[Vset][:, None] * NT + np.arange(nt)[None, :]).reshape(-1)
+        K[k * nt:, k * nt:] = np.kron(g_vv, np.eye(nt))
+        B[k * nt:] = lc.qv_block_matrix(aq, vids, nt_obs=nt)
+        rows_v = (vids[:, None] * NT + np.arange(nt)[None, :]).reshape(-1)
         d = {key: np.concatenate([d[key], dv_all[key][rows_v]]) for key in d}
     K *= s
     K.reshape(-1, order="A")[:: n + 1] += 1.0
     L, info = lapack.dpotrf(K, lower=1, overwrite_a=1)
     assert info == 0, info
-    out = {"name": name, "k": int(k), "vel_set": Vset.tolist(), "nt_obs": nt, "scale": s,
+    out = {"name": name, "k": int(k), "vel_set": Vset.tolist(), "paired": bool(args.paired), "nt_obs": nt, "scale": s,
            "pressure": "eulerian" if args.eulerian else "lagrangian",
            "logdet_K": float(2 * np.log(L.diagonal()).sum())}
     E = sla.solve_triangular(L, B, lower=True, overwrite_b=True, check_finite=False)  # L^{-1} B
@@ -121,6 +148,18 @@ def evaluate(name, S):
     for key in d:
         u = sla.solve_triangular(L, d[key], lower=True, check_finite=False)
         out[f"qrel_{key}"] = float(np.linalg.norm(q_true - s * (E.T @ u)) / np.linalg.norm(q_true))
+    del E
+    if ctl is not None:
+        W = np.empty((n, c_x.shape[1] * taus.size))
+        for a, i in enumerate(S):
+            W[a * nt:(a + 1) * nt] = lc.w_pressure_rows(c_x[i], nt, taus)
+        for a, j in enumerate(vids):
+            W[(k + a) * nt:(k + a + 1) * nt] = lc.w_velocity_rows(ctl["gsc"][j], nt, taus)
+        W = sla.solve_triangular(L, W, lower=True, overwrite_b=True, check_finite=False)
+        fa = float(np.einsum("ij,ij->", W, W))
+        out["f_A"] = fa
+        out["param_var_frac"] = float(1.0 - s * fa / w_prior)
+        del W
     log(json.dumps(out))
     return out
 

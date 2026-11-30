@@ -47,10 +47,48 @@ def test_lagrangian_forward_prediction_build(tmp_path):
 
 
 def test_existing_inputs_skip_build(tmp_path):
-    p = plan(tmp_path, existing=("K_lag_nt256_2d.h5", "B_lag_nt256.h5"), pressure="lagrangian", obs_window_steps=256)
+    kw = dict(criterion="D", goal_oriented=True, pressure="lagrangian", obs_window_steps=256)
+    p = plan(tmp_path, existing=("K_lag_nt256_2d.h5", "B_lag_nt256.h5"), **kw)
     assert p["commands"]["build"] is None
-    p = plan(tmp_path, existing=("K_lag_nt256_2d.h5",), pressure="lagrangian", obs_window_steps=256)
+    p = plan(tmp_path, existing=("K_lag_nt256_2d.h5",), **kw)
     assert "--skip-k" in p["commands"]["build"] and "--skip-b" not in p["commands"]["build"]
+    # standard D-optimal needs only K
+    p = plan(tmp_path, existing=("K_lag_nt256_2d.h5",), pressure="lagrangian", obs_window_steps=256)
+    assert p["commands"]["build"] is None
+    p = plan(tmp_path, pressure="lagrangian", obs_window_steps=256)
+    assert "--skip-b" in p["commands"]["build"] and "--skip-k" not in p["commands"]["build"]
+
+
+def test_paired_velocity(tmp_path):
+    p = plan(tmp_path, criterion="D", goal_oriented=True, pressure="eulerian", velocity={"paired": True}, budget=80)
+    assert p["tag"] == "eul_nt420_VP" and not p["native_eulerian_inputs"] and p["block_rows"] == 840
+    assert p["K"].endswith("K_eul_nt420_VP_2d.h5") and p["B"].endswith("B_eul_nt420_VP.h5")
+    b = p["commands"]["build"]
+    assert "--paired" in b and "--eulerian" in b and "--vel-set" not in b
+    assert "--paired" in p["commands"]["evaluate"]
+    assert p["design"].endswith("designs/qoi_eul_nt420_VP.txt")
+    # the factor is 4x a pressure-only one: 80 paired sensors at 420 s need 80 GB GPUs
+    assert p["constraint"] == "gpu&hbm80g"
+    assert plan(tmp_path, criterion="D", goal_oriented=True, velocity={"paired": True}, obs_window_steps=256,
+                budget=80)["constraint"] == "gpu"
+    with pytest.raises(R.ConfigError):
+        plan(tmp_path, velocity={"paired": True, "channels": 2})
+
+
+def test_standard_a_builds_w(tmp_path):
+    p = plan(tmp_path, criterion="A", goal_oriented=False)  # native Eulerian K, only W is built
+    assert p["objective"] == "aoptimal" and p["W"].endswith("W_eul_nt420.h5")
+    b = p["commands"]["build"]
+    assert "--w" in b and "--skip-k" in b and "--skip-b" in b and "--eulerian" in b
+    sel = p["commands"]["select"]
+    assert sel[sel.index("--h5_store_G") + 1] == p["W"]
+    p = plan(tmp_path, existing=("W_lag_nt256_VP.h5", "K_lag_nt256_VP_2d.h5"), criterion="A", goal_oriented=False,
+             pressure="lagrangian", obs_window_steps=256, velocity={"paired": True})
+    assert p["commands"]["build"] is None
+    p = plan(tmp_path, criterion="A", goal_oriented=False, standard_a={"n_control": 64, "tau_stride": 8})
+    assert p["W"].endswith("W_eul_nt420_c64s8.h5")
+    with pytest.raises(R.ConfigError):  # W is not Schur-conditioned on a fixed velocity set
+        plan(tmp_path, criterion="A", goal_oriented=False, pressure="lagrangian", velocity={"channels": 3})
 
 
 def test_velocity_conditioning(tmp_path):
@@ -81,8 +119,6 @@ def test_explicit_velocity_list_gets_stable_tag(tmp_path):
 def test_errors(tmp_path):
     with pytest.raises(R.ConfigError):
         plan(tmp_path, criterion="E")
-    with pytest.raises(R.ConfigError):
-        plan(tmp_path, criterion="A", goal_oriented=False)          # aoptimal needs paths.g
     with pytest.raises(R.ConfigError):
         plan(tmp_path, criterion="D", goal_oriented=True, r_sq=1e3)  # stock A_inv is for 1e4
     with pytest.raises(R.ConfigError):
