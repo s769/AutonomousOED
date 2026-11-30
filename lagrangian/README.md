@@ -103,6 +103,33 @@ For AutInv MAP with a velocity subset, `AutonomousInversion/src/util/make_sparse
 builds `K_aug` with `n_obs = 175 + |V|` (instead of 350), the matching `gamma_rstar` columns,
 aug obs and index file for `compute_map_mp -aobs/-agamma/-aidx`.
 
+## 3b. A velocity channel at every selected sensor, and exact standard A (`../select_velocity.py`)
+
+When every selected sensor carries its own velocity channel the velocity set grows with the design,
+so the fixed-set files of section 3 do not apply. `select_velocity.py` keeps the same conditioned
+(Schur) operators as *retained state* instead: `Kt = I + s C^S_SS` and its factor (pressure-sized),
+the small lag tensors `u`, `wq`, and scores a candidate as one bordered block of `2 nt` rows
+`[pressure; whitened velocity]`. Derivation, formulas and what was checked: `VELOCITY_SCHUR.md`.
+
+    select_velocity.py K_<tag>_2d.h5 BUDGET --r_sq 1e4 --velocity {paired,none} [--lagrangian]
+        --objective {doptimal,qoi,aqoi,aoptimal} [--h5_store_B B_<tag>.h5] [--h5_store_M M_<tag>_2d.h5]
+        [--checkpoint_file F] [--restart_from F] [--exclude_file F] [--precision double]
+
+* inputs are the **pressure-only** files (no `*_VP` files); the velocity terms come from
+  `a_tensor_600_sensors.npz`, `gamma_red_600_sensors.npz`, `aq_tensor_600_sensors.npz` (and
+  `a2_tensor_600_sensors.npz`, `gamma2_red_600_sensors.npz` for standard A). `--lagrangian` applies
+  `a - rho g Gamma_red` (it must match the K file; the file attributes are checked).
+* objectives: `doptimal` = log det of the paired Hessian; `qoi` = `logdet Gamma_q - logdet Gamma_q,post`
+  (uses `Kq_prior_4.h5` itself, no stored inverse, so any `r_sq` works); `aqoi` = `tr(Gamma_q -
+  Gamma_q,post)/s` (= `tr[K^-1 B B^T]` of the block formulation); `aoptimal` = `tr(K^-1 M)`, `M = G G^*`
+  (exact standard A; `--h5_store_M`, with or without velocity).
+* `--velocity none` runs the same code on `nt`-row blocks and gives the `select_sensors.py`
+  objectives (`doptimal`, `qoi`, `aqoi`) -- several times faster for the goal objectives because no
+  solve with all 8820 QoI columns is done per candidate.
+* launch exactly like `select_sensors.py` (MPI over candidates, one GPU per rank, checkpoint in the
+  same two-column format, `<checkpoint>.timing.json` with per-step time and GPU peak). `oed_run.py`
+  uses it for `velocity.paired: true` and for `criterion: A, goal_oriented: false`.
+
 ## Files
 
 | File | Purpose |
@@ -112,6 +139,7 @@ aug obs and index file for `compute_map_mp -aobs/-agamma/-aidx`.
 | `build_oed_inputs.py` | OED-format K / B / A_inv: Lagrangian, `--nt-obs`, `--vel-set` |
 | `velocity_sweep.py` | sparse-velocity study on the 175 set (singles, greedy, geographic, random) |
 | `eval_design.py` | fp64 evaluation of any design: logdet, goal objective, QoI variance, QoI MAP error |
+| `VELOCITY_SCHUR.md` | math of the paired-velocity / standard-A selection in `../select_velocity.py`, validation, cost |
 | `$O/jobs/run_select.sh` | selection launcher (`h5torch-mpi-cu13` env, auto-resume) |
 
 ## Results (2026-11-29, `r_sq` = scale = 1e4, noisy data unless stated)

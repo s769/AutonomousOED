@@ -260,14 +260,14 @@ def resolve(user_cfg, exists=os.path.exists):
     #   select_sensors.py: one factor; the row-factor objectives peak near 5 GB + 2.5x the factor.
     #   select_velocity.py: Kt and Lt (plus Mt and Q for standard A), Bt and E0 (budget*block x 8820)
     #   for the goal objectives, plus lag tensors, Gamma_q factors and scoring scratch.  Measured
-    #   (16 ranks, fp32): paired D 17.5 GB at 175 x 256 and 16.5 GB at 100 x 420; paired goal D
-    #   23.6 GB at 175 x 256 and 22.2 GB at 100 x 420; paired standard A 33.7 GB (fp32) and 63.4 GB
-    #   (fp64) at 102 x 420.
+    #   (16 ranks, fp32): paired D 19.3 GB at 175 x 256, 18.3 GB at 102 x 420, 48.8 GB at 175 x 420;
+    #   paired goal D 23.0 GB at 175 x 256, 21.9 GB at 102 x 420, 53.0 GB at 175 x 420; paired
+    #   standard A 33.7 GB (fp32) and 63.4 GB (fp64) at 102 x 420.
     bytes_ = 4 if precision == "single" else 8
     factor_gb = (int(cfg["budget"]) * block) ** 2 * bytes_ / 1e9
     if use_sv:
         rows_gb = int(cfg["budget"]) * block * 8820 * bytes_ / 1e9
-        peak_gb = {"doptimal": 3.5 + 2 * factor_gb, "qoi": 6 + 2 * factor_gb + 2 * rows_gb,
+        peak_gb = {"doptimal": 5.5 + 2 * factor_gb, "qoi": 6 + 2 * factor_gb + 2 * rows_gb,
                    "aqoi": 6 + 2 * factor_gb + 2 * rows_gb, "aoptimal": 7 + 4 * factor_gb}[objective]
     else:
         peak_gb = 5 + 2.5 * factor_gb if objective != "doptimal" else 1 + 1.05 * factor_gb

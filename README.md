@@ -12,6 +12,7 @@ This repository contains the scripts used to reproduce the performance benchmark
 - `run_scaling.sh`: Slurm wrapper to run both strong + weak scaling.
 - `io_profile.py`: per-candidate I/O and GPU runtime breakdown.
 - `select_sensors.py`: MPI greedy selection on an HDF5-backed CSZ \(K\) matrix (real dataset required).
+- `select_velocity.py`: the same greedy selection when every selected sensor also carries a velocity channel (pressure-sized factors, `lagrangian/VELOCITY_SCHUR.md`), and exact standard A-optimality.
 - `oed_hist.py`: generate random-configuration baselines and plot the histogram.
 - `evaluate_uniform_grid.py`: objective value of a uniform-grid sensor network.
 - `plot_single_gpu.py`, `plot_scaling_results.py`, `plot_io_trace.py`, `animate_sensor_select.py`: figures.
