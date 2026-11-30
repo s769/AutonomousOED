@@ -36,141 +36,9 @@ def get_block_from_h5(h5_dset, Nt, block_row_idx, block_col_idx, device, dtype):
     return torch.from_numpy(block_numpy).to(device=device, dtype=dtype)
 
 
-def fill_column_buffer(h5_dset, Nt, S_indices, candidate_idx, buffer_tensor, device, dtype):
-    """Fetches the off-diagonal blocks K_{S, c} for the Schur update."""
-    for i, s_row in enumerate(S_indices):
-        fetch_row, fetch_col = min(s_row, candidate_idx), max(s_row, candidate_idx)
-        block = get_block_from_h5(h5_dset, Nt, fetch_row, fetch_col, device, dtype)
-
-        # Transpose if we had to fetch the upper triangle but need the lower
-        if s_row > candidate_idx:
-            block = block.T
-
-        buffer_tensor[i * Nt : (i + 1) * Nt, :] = block
-
-
-def build_random_config_sequentially(
-    h5_dset, Nt, available_indices, budget, device, compute_dtype, r_sq, rng,
-    return_factor=False,
-):
-    """
-    Builds a purely random sensor configuration incrementally.
-    Uses the Schur complement update to guarantee the matrix remains SPD.
-    If a randomly selected sensor is highly collinear with the current set, it is rejected.
-
-    When return_factor is True, also returns the final Cholesky factor L_S of the full
-    K_S, enabling a single goal-oriented (QOI) objective evaluation for the config.
-    """
-    max_size = budget * Nt
-    L_S_global = torch.zeros((max_size, max_size), device=device, dtype=compute_dtype)
-
-    S_indices = []
-    current_pool = list(available_indices)
-    current_log_det = 0.0
-
-    for k in range(budget):
-        # Shuffle the available pool so we draw candidates in a random order
-        rng.shuffle(current_pool)
-        found_valid_sensor = False
-
-        for c in current_pool:
-            # 1. Fetch the diagonal block for the candidate
-            K_cc = get_block_from_h5(h5_dset, Nt, c, c, device, compute_dtype)
-            K_cc = 0.5 * (K_cc + K_cc.T)  # Ensure strict symmetry
-            K_cc.mul_(r_sq).diagonal().add_(1.0)
-
-            if k == 0:
-                try:
-                    L_cc = torch.linalg.cholesky(K_cc)
-                    L_S_global[0:Nt, 0:Nt] = L_cc
-                    current_log_det += 2 * torch.sum(torch.log(torch.diag(L_cc))).item()
-                    found_valid_sensor = True
-                except torch.linalg.LinAlgError:
-                    pass
-            else:
-                # 2. Fetch the off-diagonal blocks K_{S, c}
-                K_Sc = torch.empty((k * Nt, Nt), dtype=compute_dtype, device=device)
-                fill_column_buffer(h5_dset, Nt, S_indices, c, K_Sc, device, compute_dtype)
-                K_Sc.mul_(r_sq)
-
-                L_S_current = L_S_global[: k * Nt, : k * Nt]
-
-                # 3. Schur Complement Update
-                # Solve: L_S * Y = K_Sc  => Y = L_S \ K_Sc
-                Y = torch.linalg.solve_triangular(L_S_current, K_Sc, upper=False)
-
-                # K_Schur = K_cc - Y^T * Y
-                K_Schur = K_cc - Y.T @ Y
-
-                max_diag = torch.max(torch.abs(K_Schur.diagonal())).item()
-                if max_diag == 0: 
-                    max_diag = 1.0
-
-                # Try Cholesky on the Schur complement with standard jitter loop
-                for jitter in [0.0]:
-                    try:
-                        if jitter > 0:
-                            K_temp = K_Schur.clone()
-                            K_temp.diagonal().add_(jitter * max_diag)
-                            L_cc = torch.linalg.cholesky(K_temp)
-                        else:
-                            L_cc = torch.linalg.cholesky(K_Schur)
-
-                        # Success! Update the global Cholesky factor
-                        L_S_global[k * Nt : (k + 1) * Nt, : k * Nt] = Y.T
-                        L_S_global[k * Nt : (k + 1) * Nt, k * Nt : (k + 1) * Nt] = L_cc
-                        
-                        # Accumulate objective
-                        current_log_det += 2 * torch.sum(torch.log(torch.diag(L_cc))).item()
-                        found_valid_sensor = True
-                        break
-                    except torch.linalg.LinAlgError:
-                        continue
-
-            if found_valid_sensor:
-                S_indices.append(c)
-                current_pool.remove(c)  # Prevent picking it again
-                break  # Break inner loop, move to next k
-
-        if not found_valid_sensor:
-            # We exhausted the entire remaining pool without finding an independent sensor
-            # This is mathematically possible if budget is extremely close to Nd
-            if return_factor:
-                return None, None, None
-            return None, None
-
-    if return_factor:
-        return S_indices, current_log_det, L_S_global
-    return S_indices, current_log_det
-
-
-def pre_screen_sensors(h5_k, Nt, indices, device, dtype):
-    """Removes sensors that are inherently non-SPD due to numerical artifacts."""
-    valid_sensors = []
-    print("\nPre-screening sensors for local positive-definiteness...")
-    
-    for s in tqdm(indices, desc="Screening"):
-        block = get_block_from_h5(h5_k, Nt, s, s, device, dtype)
-        
-        block = 0.5 * (block + block.T)
-        block.diagonal().add_(1.0)
-        
-        try:
-            torch.linalg.cholesky(block)
-            valid_sensors.append(s)
-        except torch.linalg.LinAlgError:
-            pass
-            
-        del block
-        torch.cuda.empty_cache()
-        
-    removed = len(indices) - len(valid_sensors)
-    if removed > 0:
-        print(f"Removed {removed} poison-pill sensors from candidate pool.")
-    else:
-        print("All sensors passed positive-definiteness check.")
-        
-    return valid_sensors
+def sample_random_config(available_indices, budget, rng):
+    """Draw a full random budget-sensor configuration (no sequential repair)."""
+    return rng.choice(available_indices, size=budget, replace=False).tolist()
 
 
 def build_k_submatrix_from_h5(h5_dset, Nt, S_indices, device, r_sq, dtype):
@@ -638,6 +506,46 @@ def plot_qoi_histogram(checkpoint_file, reg_file, goal_file, budget, device, com
     print(f"Histogram saved to {plot_path}")
 
 
+def _load_doptimal_checkpoint_values(data):
+    """Extract D-optimal objective values from a checkpoint file.
+
+    Supports:
+    - 1 column: scalar objective per line
+    - 2 columns: reg_obj goal_obj (QOI random-sample checkpoints)
+    - 3+ columns: index reg_obj [goal_obj] (greedy / cross-eval checkpoints)
+    """
+    data = np.asarray(data, dtype=float)
+    if data.ndim == 0:
+        return np.atleast_1d(data)
+    if data.ndim == 1:
+        return data
+    if data.shape[1] == 1:
+        return data[:, 0]
+    if data.shape[1] == 2:
+        return data[:, 0]
+    return data[:, 1]
+
+
+def _objective_from_file(path, budget):
+    """Read an objective value from a results file.
+
+    For a greedy checkpoint (one line per selected sensor) the cumulative
+    objective after ``budget`` sensors is returned, or the last line if the
+    file is shorter. For a single-value file the value itself is returned.
+    """
+    data = np.loadtxt(path)
+    if data.ndim == 2 and data.shape[1] >= 2 and np.all(data[:, 0] == np.round(data[:, 0])):
+        # "index objective [...]" lines, as written by select_sensors.py
+        values = data[:, 1]
+    else:
+        values = np.atleast_1d(_load_doptimal_checkpoint_values(data))
+    if values.size == 0:
+        raise ValueError(f"No objective values found in {path}")
+    if budget is not None and values.size >= budget:
+        return float(values[budget - 1])
+    return float(values[-1])
+
+
 def plot_histogram(checkpoint_file, optimal_value, uniform_value, budget, args):
     print("Generating plot...")
 
@@ -678,7 +586,7 @@ def plot_histogram(checkpoint_file, optimal_value, uniform_value, budget, args):
             linestyle="dashed",
             linewidth=3,
             label="Uniform Configuration",
-        )   
+        )
     ax.set_xlabel("D-Optimal Objective Value")
     ax.set_ylabel("Probability Density")
     ax.ticklabel_format(axis="y", style="sci", scilimits=(0, 0), useMathText=True)
@@ -698,7 +606,7 @@ def plot_histogram(checkpoint_file, optimal_value, uniform_value, budget, args):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Generate Histogram using Sequential Block-Cholesky Random Sampling"
+        description="Generate Histogram via Direct Random Sensor-Config Sampling"
     )
 
     parser.add_argument("--h5_store_K", type=str, required=False, help="Path to HDF5 store for K.")
@@ -732,8 +640,28 @@ def main():
         default="both",
         help="Which objective histogram to plot in QOI mode.",
     )
+    parser.add_argument(
+        "--optimal_file",
+        type=str,
+        default=None,
+        help=(
+            "Checkpoint written by select_sensors.py (lines of 'index objective'). "
+            "The objective after --budget sensors is used as the optimal value."
+        ),
+    )
+    parser.add_argument(
+        "--uniform_file",
+        type=str,
+        default=None,
+        help="File written by evaluate_uniform_grid.py; its value is used as the uniform-grid value.",
+    )
 
     args = parser.parse_args()
+
+    if args.optimal_value is None and args.optimal_file:
+        args.optimal_value = _objective_from_file(args.optimal_file, args.budget)
+    if args.uniform_value is None and args.uniform_file:
+        args.uniform_value = _objective_from_file(args.uniform_file, None)
 
     if args.objective == "qoi" and not args.plot_only:
         if not args.h5_store_A_inv or not args.h5_store_B:
@@ -770,6 +698,7 @@ def main():
                     args.checkpoint_file, args.optimal_value, args.uniform_value, args.budget, args
                 )
         return
+
     # --- HDF5 POSIX I/O Initialization ---
     try:
         h5_file_K = h5py.File(args.h5_store_K, mode="r", rdcc_nbytes=0)
@@ -791,11 +720,8 @@ def main():
 
     if rank == 0:
         print(f"Total available sensors (Nd): {Nd}")
-        available_indices = pre_screen_sensors(h5_k, Nt, available_indices, device, compute_dtype)
-    else:
-        available_indices = None
-        
-    available_indices = comm.bcast(available_indices, root=0)
+        print(f"Sampling full random configs of size {args.budget} (no sequential repair).")
+        print(f"Device={device}, precision={args.precision}, r_sq={args.r_sq}")
 
     # Determine how many configurations still need to be generated in total.
     checkpoint_merger = None
@@ -822,7 +748,7 @@ def main():
     samples_needed = comm.bcast(samples_needed, root=0)
 
     local_results = []
-    local_cornered_retries = 0
+    local_failed_retries = 0
 
     worker_rng = np.random.RandomState(args.seed + rank * 1000)
     rank_checkpoint = f"{args.checkpoint_file}.rank{rank}"
@@ -885,9 +811,7 @@ def main():
             # Direct random configs + one Cholesky (matrix is healthy; no
             # sensor-by-sensor SPD repair needed).
             while True:
-                config = worker_rng.choice(
-                    available_indices, size=args.budget, replace=False
-                ).tolist()
+                config = sample_random_config(available_indices, args.budget, worker_rng)
 
                 if args.objective == "doptimal":
                     K_S = build_k_submatrix_from_h5(
@@ -899,11 +823,11 @@ def main():
                         del L, K_S
                     except torch.linalg.LinAlgError:
                         del K_S
-                        local_cornered_retries += 1
+                        local_failed_retries += 1
                         continue
 
                     if not np.isfinite(reg_obj):
-                        local_cornered_retries += 1
+                        local_failed_retries += 1
                         continue
                     local_results.append(reg_obj)
                     _append_checkpoint_line(rank_checkpoint, reg_obj)
@@ -924,7 +848,7 @@ def main():
                     fp64_scratch=fp64_scratch,
                 )
                 if not (np.isfinite(reg_obj) and np.isfinite(goal_obj)):
-                    local_cornered_retries += 1
+                    local_failed_retries += 1
                     if rank == 0:
                         print(
                             f"[Retry] Rank {rank}: Non-finite objective "
@@ -945,7 +869,7 @@ def main():
             pbar.close()
 
         all_results = comm.gather(local_results, root=0)
-        total_retries = comm.reduce(local_cornered_retries, op=MPI.SUM, root=0)
+        total_retries = comm.reduce(local_failed_retries, op=MPI.SUM, root=0)
         work_win.Free()
 
         if rank == 0:
@@ -956,7 +880,7 @@ def main():
                 print("        GENERATION REPORT")
                 print("=" * 40)
                 print(f"Target Valid Samples: {len(flat_results)}")
-                print(f"Total Retries Issued: {total_retries}")
+                print(f"Total Failed Retries: {total_retries}")
                 print(f"Master Checkpoint:    {args.checkpoint_file}")
                 print("=" * 40 + "\n")
 
@@ -981,7 +905,7 @@ def main():
                     )
             
     finally:
-        if 'h5_file_K' in locals():
+        if "h5_file_K" in locals():
             h5_file_K.close()
 
 

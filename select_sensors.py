@@ -30,6 +30,23 @@ from qoi_ops import (
     fill_h_submatrix_pinned,
 )
 
+
+def _write_demo_progress(checkpoint_file, k, budget, phase, order=None):
+    """Sidecar JSON so the demo UI is not stuck behind srun stdout buffering."""
+    if not checkpoint_file:
+        return
+    path = checkpoint_file + ".progress.json"
+    tmp = path + ".tmp"
+    payload = {"k": int(k), "budget": int(budget), "phase": phase}
+    if order is not None:
+        payload["order"] = [int(x) for x in order]
+    with open(tmp, "w") as f:
+        json.dump(payload, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
 # solve_triangular copies a non-contiguous view of L_S. That copy grows with
 # the sensor count, so keep each triangular solve at this size.
 _SOLVE_BLOCK = 8192
@@ -861,9 +878,18 @@ def main():
 
     S_indices = comm.bcast(S_indices, root=0)
 
+    if args.wait_for_go and rank == 0:
+        _write_demo_progress(
+            args.checkpoint_file,
+            len(S_indices),
+            args.budget,
+            "preparing",
+            order=S_indices,
+        )
+
     if len(S_indices) > 0:
         if rank == 0:
-            print("Rebuilding Cholesky factor...")
+            print("Rebuilding Cholesky factor...", flush=True)
         current_k_size = len(S_indices) * Nt
 
         K_S_rebuilt = None
@@ -947,6 +973,12 @@ def main():
                 log_dets = [cur] * len(S_indices)
         elif rank == 0 and log_dets:
             current_log_det = log_dets[-1]
+        if rank == 0:
+            print("Cholesky rebuild finished.", flush=True)
+
+    # All ranks finish the rebuild above before rank 0 advertises ready.
+    if args.wait_for_go:
+        comm.Barrier()
 
     recent_marginals = []
     if rank == 0 and len(log_dets) >= 2:
@@ -962,14 +994,36 @@ def main():
                 f"READY_FOR_SELECTION n={n_at_rebuild} waiting on {args.wait_for_go}",
                 flush=True,
             )
+            _write_demo_progress(
+                args.checkpoint_file,
+                n_at_rebuild,
+                args.budget,
+                "ready",
+                order=S_indices,
+            )
             while not os.path.isfile(args.wait_for_go):
                 time.sleep(0.05)
             print("DEMO_PHASE=selecting", flush=True)
             print("GO received — starting selection", flush=True)
+            _write_demo_progress(
+                args.checkpoint_file,
+                n_at_rebuild,
+                args.budget,
+                "selecting",
+                order=S_indices,
+            )
         comm.Barrier()
 
     t_sel0 = time.time()
     if rank == 0:
+        if not args.wait_for_go:
+            _write_demo_progress(
+                args.checkpoint_file,
+                len(S_indices),
+                args.budget,
+                "selecting",
+                order=S_indices,
+            )
         pbar = tqdm(total=args.budget, initial=len(S_indices), desc="Selecting")
 
     try:
@@ -1696,6 +1750,15 @@ def main():
             if rank == 0:
                 pbar.update(1)
                 # log_dets already appended above before L update
+                n_now = len(S_indices)
+                print("PROGRESS %d/%d" % (n_now, args.budget), flush=True)
+                _write_demo_progress(
+                    args.checkpoint_file,
+                    n_now,
+                    args.budget,
+                    "selecting",
+                    order=S_indices,
+                )
 
             k = len(S_indices)
             refreshed_L = False
