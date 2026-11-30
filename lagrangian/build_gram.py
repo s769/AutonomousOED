@@ -382,7 +382,7 @@ def cmd_run(args):
             asym = 0.0
             for a in range(b):
                 asym = max(asym, float((T4[a] - T4[:, :, a, :].permute(2, 0, 1)).abs().max()))
-            info["raw_gram_asym_rel"] = asym / float(T.abs().max())
+            info["raw_gram_asym_rel"] = asym / float(torch.linalg.vector_norm(T, float("inf")))
             Vh = V.cpu().numpy().reshape(b, nt, -1)
             np.savez(f"{wd}/vel_{I}.npz", rows=np.asarray(rows), a2=Vh[:, :, :NS].transpose(0, 2, 1),
                      achk=Vh[:, :, NS:].transpose(0, 2, 1))
@@ -394,7 +394,7 @@ def cmd_run(args):
             strip = T[a * nt:(a + 1) * nt].cpu().numpy()
             write_blocks(fd, offs, strip, i, cols, nt, mirror=True, pool=pool)
         os.fsync(fd)
-        info.update(write_s=time.time() - tw, total_s=time.time() - tt, max_abs=float(T.abs().max()))
+        info.update(write_s=time.time() - tw, total_s=time.time() - tt, max_abs=float(torch.linalg.vector_norm(T, float("inf"))))
         del T
         torch.cuda.empty_cache()
         json.dump(info, open(f"{wd}/tile_{I}_{J}.done", "w"))
