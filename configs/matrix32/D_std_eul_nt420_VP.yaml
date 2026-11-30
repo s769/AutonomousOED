@@ -5,5 +5,5 @@ pressure: eulerian
 obs_window_steps: null
 velocity:
   paired: true
-budget: 64
+budget: 100
 r_sq: 1.0e4

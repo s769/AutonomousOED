@@ -11,25 +11,34 @@ A single YAML/JSON config says what experiment to run:
     velocity:
       paired:              true | false          (true: every sensor carries a velocity channel as
                                                   well as its pressure channel, in selection and in
-                                                  evaluation; candidates become 2*nt-row blocks)
+                                                  evaluation)
+      paired_method:       schur | blocks        (schur, default: select_velocity.py on the
+                                                  pressure-only files, pressure-sized factors;
+                                                  blocks: 2*nt-row candidate blocks in *_VP files
+                                                  with select_sensors.py -- 4x the memory, kept as
+                                                  a validation reference)
       channels:            0 | N | [positions]   (a FIXED set of velocity channels at sensor sites;
                                                   N = first N of order_file; positions index the
                                                   175-sensor list)
       condition_selection: true | false          (true: greedy pressure selection on the Schur
                                                   complement given the channels; false: channels
                                                   are only added when the design is evaluated)
-    standard_a:       {n_control, tau_stride}    (criterion A, goal_oriented false: tr(Gamma_post)
-                                                  by quadrature over n_control area-uniform control
-                                                  nodes and every tau_stride-th parameter time)
     budget, r_sq, precision, slurm, paths        (see DEFAULTS)
+
+Standard A-optimality (criterion A, goal_oriented false) is exact: tr(K^-1 M) with M = G G^* read
+from <paths.out>/M_<tag>_2d.h5 (lagrangian/build_gram.py writes the primary M_eul_nt420_2d.h5,
+build_m_inputs.py derives the other windows / Lagrangian pressure).  The earlier control-point
+quadrature (W files) is not converged in the number of control nodes and is no longer used.
 
 The driver resolves the config into three stages and either prints the plan, writes/submits
 Slurm scripts, or runs the commands in the current allocation:
 
-    build     lagrangian/build_oed_inputs.py   K / B / A_inv / W files (skipped when they exist, and
+    build     lagrangian/build_oed_inputs.py   K / B / A_inv files (skipped when they exist, and
                                                for the native Eulerian full-window case, which
-                                               uses K_prior_4_2d_rebuilt.h5 directly)
-    select    select_sensors.py                greedy selection (auto-resumes from its checkpoint)
+                                               uses K_prior_4_2d_rebuilt.h5 directly);
+              lagrangian/build_m_inputs.py     M for standard A (from M_eul_nt420_2d.h5)
+    select    select_sensors.py                greedy selection (auto-resumes from its checkpoint);
+              select_velocity.py               paired velocity (schur) and standard A
     evaluate  lagrangian/eval_design.py        independent fp64 evaluation (+ uniform-175 baseline)
 
 Usage:
@@ -60,8 +69,8 @@ DEFAULTS = {
     "goal_oriented": False,
     "pressure": "eulerian",
     "obs_window_steps": None,
-    "velocity": {"paired": False, "channels": 0, "order_file": None, "condition_selection": True},
-    "standard_a": {"n_control": 128, "tau_stride": 4},
+    "velocity": {"paired": False, "paired_method": "schur", "channels": 0, "order_file": None,
+                 "condition_selection": True},
     "budget": 175,
     "r_sq": 1.0e4,
     "precision": "single",
@@ -73,7 +82,8 @@ DEFAULTS = {
         "k_eulerian_2d": FILES + "/K_prior_4_2d_rebuilt.h5",
         "b_eulerian_2d": FILES + "/GFqs_prior_4_2d.h5",
         "a_inv": FILES + "/Kq_inv_prior4_1e4_2d.h5",  # (1e4 Gamma_q)^{-1}: valid for r_sq = 1e4 only
-        "g": None,  # standard A-optimal W/G file; default <out>/W_<tag>.h5 built by the driver
+        "m": None,  # standard A-optimal M = G G^* file; default <out>/M_<tag>_2d.h5
+        "gamma_q": FILES + "/Kq_prior_4.h5",  # Gamma_q (flat), used by select_velocity.py for goal-oriented D
         "conda_prefix": "/global/common/software/m4767/srvenkat/conda/envs/h5torch-mpi-cu13",
     },
     "slurm": {
@@ -163,63 +173,98 @@ def resolve(user_cfg, exists=os.path.exists):
     paired = bool(vc["paired"])
     if paired and vel:
         raise ConfigError("velocity.paired and velocity.channels are mutually exclusive")
-    block = nt * (2 if paired else 1)  # rows per candidate
+    if vc["paired_method"] not in ("schur", "blocks"):
+        raise ConfigError("velocity.paired_method must be schur or blocks")
+    blocks = paired and vc["paired_method"] == "blocks"  # naive 2*nt-row candidate blocks (*_VP files)
+    block = nt * (2 if blocks else 1)  # rows per candidate in the files and in the retained factor
+    # select_velocity.py: paired velocity on the pressure-only files, and exact standard A
+    use_sv = (paired and not blocks) or objective == "aoptimal"
+    if objective == "aoptimal" and blocks:
+        raise ConfigError("standard A-optimal with paired velocity needs velocity.paired_method: schur "
+                          "(there is no paired M file)")
 
     # --- input files ---------------------------------------------------------------------
-    tag = f"{'eul' if eul else 'lag'}_nt{nt}" + (f"_{vtag}" if conditioned else "") + ("_VP" if paired else "")
-    native = eul and nt == NT_FULL and not conditioned and not paired
+    # tag names the design; in_tag the input files (the same, except that the schur method reads the
+    # pressure-only files for a paired design)
+    in_tag = f"{'eul' if eul else 'lag'}_nt{nt}" + (f"_{vtag}" if conditioned else "") + ("_VP" if blocks else "")
+    tag = in_tag + ("_VP" if paired and not blocks else "")
+    native = eul and nt == NT_FULL and not conditioned and not blocks
     if native:
         K, B, Ainv = P["k_eulerian_2d"], P["b_eulerian_2d"], P["a_inv"]
     else:
-        K, B = f"{out}/K_{tag}_2d.h5", f"{out}/B_{tag}.h5"
-        Ainv = f"{out}/Ainv_{tag}.h5" if conditioned else P["a_inv"]
-    sa = cfg["standard_a"]
-    wtag = "" if (int(sa["n_control"]), int(sa["tau_stride"])) == (128, 4) else f"_c{int(sa['n_control'])}s{int(sa['tau_stride'])}"
-    W = P["g"] or f"{out}/W_{tag}{wtag}.h5"
+        K, B = f"{out}/K_{in_tag}_2d.h5", f"{out}/B_{in_tag}.h5"
+        Ainv = f"{out}/Ainv_{in_tag}.h5" if conditioned else P["a_inv"]
+    M = P["m"] or f"{out}/M_{in_tag}_2d.h5"
     if "K_prior_4_2d.h5" in os.path.basename(K):
         raise ConfigError("K_prior_4_2d.h5 is corrupted; use K_prior_4_2d_rebuilt.h5")
-    if objective == "qoi" and not conditioned and float(cfg["r_sq"]) != 1.0e4:
+    if objective == "qoi" and not conditioned and not use_sv and float(cfg["r_sq"]) != 1.0e4:
         raise ConfigError("the stock A_inv file is (1e4 Gamma_q)^{-1}; goal-oriented D needs r_sq = 1e4 "
                           "(or a velocity-conditioned build, which writes its own A_inv)")
     if objective == "aoptimal" and conditioned:
         raise ConfigError("standard A-optimal with selection conditioned on a fixed velocity set is not "
                           "implemented; use velocity.paired or condition_selection: false")
 
-    # K is always needed; B only by the goal-oriented objectives; W only by standard A.
+    # K is always needed; B only by the goal-oriented objectives; M only by standard A.
     need_b = objective in ("qoi", "aqoi")
     have_k = native or exists(K)
     have_b = (not need_b) or native or (exists(B) and (not conditioned or exists(Ainv)))
-    have_w = objective != "aoptimal" or bool(P["g"]) or exists(W)
     build = None
-    if not (have_k and have_b and have_w):
-        build = ["python", "build_oed_inputs.py", "--tag", tag, "--out-dir", out,
+    if not (have_k and have_b):
+        build = ["python", "build_oed_inputs.py", "--tag", in_tag, "--out-dir", out,
                  "--r-sq", repr(float(cfg["r_sq"])), "--dtype", "float32"]
         build += ["--eulerian"] if eul else []
         build += ["--nt-obs", str(nt)] if nt != NT_FULL else []
         build += (["--vel-set"] + [str(v) for v in vel]) if conditioned else []
-        build += ["--paired"] if paired else []
+        build += ["--paired"] if blocks else []
         build += ["--skip-k"] if have_k else []
         build += ["--skip-b"] if have_b else []
-        if not have_w:
-            build += ["--w", "--n-control", str(int(sa["n_control"])), "--tau-stride", str(int(sa["tau_stride"]))]
+    # M = G G^*: the primary Eulerian 420-step file comes from lagrangian/build_gram.py (a multi-GPU
+    # job of its own); every other window / pressure type is derived from it on one CPU node.
+    build_m, notes = None, []
+    if objective == "aoptimal" and not exists(M):
+        m_primary = f"{out}/M_eul_nt{NT_FULL}_2d.h5"
+        if P["m"] or M == m_primary:
+            notes.append(f"{M} is missing: build it with lagrangian/build_gram.py before the select stage")
+        else:
+            build_m = ["python", "build_m_inputs.py", "--src", m_primary, "--out", M, "--nt-obs", str(nt)]
+            build_m += [] if eul else ["--lagrangian"]
+            if not exists(m_primary):
+                notes.append(f"{m_primary} is missing: build it with lagrangian/build_gram.py first")
 
     # --- selection -----------------------------------------------------------------------
     name = cfg["name"] or f"{objective}_{tag}" + (f"_eval{vtag}" if vel and not conditioned else "")
     design = f"{out}/designs/{objective}_{tag}.txt"
-    select = ["select_sensors.py", K, str(int(cfg["budget"])), "--r_sq", repr(float(cfg["r_sq"])),
-              "--precision", cfg["precision"], "--objective", objective,
+    select = ["select_velocity.py" if use_sv else "select_sensors.py", K, str(int(cfg["budget"])),
+              "--r_sq", repr(float(cfg["r_sq"])), "--precision", cfg["precision"], "--objective", objective,
               "--checkpoint_file", design, "--verbose"]
-    if objective == "qoi":
+    if use_sv:
+        select += ["--velocity", "paired" if paired else "none"]
+        select += ["--lagrangian"] if (paired and not eul) else []
+        if objective == "qoi":
+            select += ["--h5_store_B", B, "--gamma_q", P["gamma_q"]]
+        elif objective == "aqoi":
+            select += ["--h5_store_B", B]
+        elif objective == "aoptimal":
+            select += ["--h5_store_M", M]
+    elif objective == "qoi":
         select += ["--h5_store_A_inv", Ainv, "--h5_store_B", B]
     elif objective == "aqoi":
         select += ["--h5_store_B", B]
-    elif objective == "aoptimal":
-        select += ["--h5_store_G", W]
 
-    # GPU memory: retained Cholesky factor (budget*block)^2; row-factor objectives (goal-oriented
-    # and A) peak near 5 GB + 2.5x the factor.
-    factor_gb = (int(cfg["budget"]) * block) ** 2 * (4 if cfg["precision"] == "single" else 8) / 1e9
-    peak_gb = 5 + 2.5 * factor_gb if objective != "doptimal" else 1 + 1.05 * factor_gb
+    # GPU memory per rank, from the retained square matrices of (budget*block)^2 entries.
+    #   select_sensors.py: one factor; the row-factor objectives peak near 5 GB + 2.5x the factor.
+    #   select_velocity.py: Kt and Lt (plus Mt and Q for standard A), Bt and E0 (budget*block x 8820)
+    #   for the goal objectives, plus lag tensors, Gamma_q factors and scoring scratch.  Measured
+    #   (16 ranks, fp32): paired D 17.5 GB at 175 x 256 and 16.5 GB at 100 x 420; paired goal D
+    #   23.6 GB at 175 x 256 and 22.2 GB at 100 x 420.
+    bytes_ = 4 if cfg["precision"] == "single" else 8
+    factor_gb = (int(cfg["budget"]) * block) ** 2 * bytes_ / 1e9
+    if use_sv:
+        rows_gb = int(cfg["budget"]) * block * 8820 * bytes_ / 1e9
+        peak_gb = {"doptimal": 3.5 + 2 * factor_gb, "qoi": 6 + 2 * factor_gb + 2 * rows_gb,
+                   "aqoi": 6 + 2 * factor_gb + 2 * rows_gb, "aoptimal": 7 + 4 * factor_gb}[objective]
+    else:
+        peak_gb = 5 + 2.5 * factor_gb if objective != "doptimal" else 1 + 1.05 * factor_gb
     constraint = S["constraint"] or ("gpu&hbm80g" if peak_gb > 36 else "gpu")
 
     # --- evaluation ----------------------------------------------------------------------
@@ -229,18 +274,21 @@ def resolve(user_cfg, exists=os.path.exists):
     ev += ["--nt-obs", str(nt)] if nt != NT_FULL else []
     ev += (["--vel-set"] + [str(v) for v in vel]) if vel else []
     ev += ["--paired"] if paired else []
-    ev += ["--n-control", str(int(sa["n_control"])), "--tau-stride", str(int(sa["tau_stride"]))]
+    ev += ["--no-w"]  # the control-point standard-A metrics are not converged; not reported
     ev += ["--design", "uniform175=uniform175"] if cfg["evaluate"]["uniform_baseline"] else []
 
     return {
         "name": name, "tag": tag, "objective": objective, "criterion": crit, "goal_oriented": goal,
         "pressure": cfg["pressure"], "nt_obs": nt, "forward_prediction": nt < NT_FULL,
-        "velocity_paired": paired, "velocity_channels": vel, "selection_conditioned_on_velocity": conditioned,
-        "native_eulerian_inputs": native, "K": K, "B": B, "A_inv": Ainv, "W": W if objective == "aoptimal" else None,
+        "velocity_paired": paired, "paired_method": vc["paired_method"] if paired else None,
+        "velocity_channels": vel, "selection_conditioned_on_velocity": conditioned,
+        "native_eulerian_inputs": native, "input_tag": in_tag, "K": K, "B": B, "A_inv": Ainv,
+        "M": M if objective == "aoptimal" else None, "selector": select[0],
         "block_rows": block, "budget": int(cfg["budget"]), "design": design,
         "eval_json": f"{out}/eval_{name}.json", "out": out,
         "gpu_factor_gb": round(factor_gb, 1), "gpu_peak_gb_estimate": round(peak_gb, 1),
-        "constraint": constraint, "commands": {"build": build, "select": select, "evaluate": ev},
+        "constraint": constraint, "notes": notes,
+        "commands": {"build": build, "build_m": build_m, "select": select, "evaluate": ev},
         "slurm": S, "conda_prefix": P["conda_prefix"],
     }
 
@@ -279,6 +327,12 @@ def design_rows(path):
 def stage_body(plan, stage):
     """Shell lines that run one stage inside an allocation (None if the stage has nothing to do)."""
     cmd = plan["commands"][stage]
+    if stage == "build":  # K / B / A_inv, then M for standard A (each only when missing)
+        cmds = [c for c in (cmd, plan["commands"].get("build_m")) if c is not None]
+        if not cmds:
+            return None
+        return CPU_ENV.format(repo=REPO) + "".join(f"srun -n 1 -c 128 --cpu-bind=none {q(c)} </dev/null\n"
+                                                   for c in cmds)
     if cmd is None:
         return None
     if stage == "select" and design_rows(plan["design"]) >= plan["budget"]:

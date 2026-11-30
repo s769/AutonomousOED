@@ -11,8 +11,13 @@ nt_obs < 420, form the joint data-space Hessian K = I + s C and report
   * f_goal = -logdet(I - (s Gamma_q)^{-1} H^T K^{-1} H),  H = s B     (goal-oriented D)
   * QoI posterior variance fraction  tr(Gamma_q,post)/tr(Gamma_q)
   * relative QoI MAP error ||q_true - q_map|| / ||q_true|| for noisy and clean data
+  * f_goal_gq = logdet Gamma_q - logdet Gamma_q,post (f_goal without the stored inverse) and
+    f_goal_a = tr(Gamma_q - Gamma_q,post)/s  (goal-oriented A)
   * f_A = tr[K^{-1} W W^T] and the parameter posterior variance fraction over the control-point
-    quadrature (standard A-optimality; needs control_600_sensors.npz)
+    quadrature (needs control_600_sensors.npz).  APPROXIMATION ONLY: the quadrature is not converged
+    in the number of control nodes (two designs swapped rank between 128 and 256 nodes), so these
+    numbers must not be used to compare designs; oed_run.py passes --no-w.  The exact standard A
+    objective tr(K^-1 G G^*) is what select_velocity.py --objective aoptimal maximises.
 --paired adds a velocity channel at every sensor of the design (instead of a fixed --vel-set).
 QoI window is always the full 420 s; B keeps all QoI columns.
 Matches AutInv compute_map_mp (q_map = s B^T K^{-1} d) -- validated on the 175 set.
@@ -67,6 +72,7 @@ with h5py.File(lc.FILES + "/Kq_prior_4.h5", "r") as h:
     Gq = h["mat"][:].reshape(nq, nq)
 with h5py.File(lc.FILES + "/Kq_inv_prior4_1e4_2d.h5", "r") as h:
     Ainv = h["K_matrix"][:] * (1e4 / s)  # stored as (1e4 Gamma_q)^{-1}
+LOGDET_GQ = float(np.linalg.slogdet(Gq)[1])
 if args.paired and len(Vset):
     raise SystemExit("--paired and --vel-set are mutually exclusive")
 import os
@@ -145,6 +151,11 @@ def evaluate(name, S):
     out["qoi_var_frac"] = float((np.trace(Gq) - np.trace(Mq)) / np.trace(Gq))
     sign, lad = np.linalg.slogdet(np.eye(nq) - Ainv @ (s * s * (E.T @ E)))
     out["f_goal"] = float(-lad) if sign > 0 else float("nan")
+    # The same objective without the stored inverse (Kq_inv_prior4_1e4_2d.h5 x Gamma_q = I only to
+    # ~7e-5): logdet Gamma_q - logdet Gamma_q,post, and the goal-oriented A value tr(Gq - Gq_post)/s.
+    sign, lad = np.linalg.slogdet(Gq - Mq)
+    out["f_goal_gq"] = float(LOGDET_GQ - lad) if sign > 0 else float("nan")
+    out["f_goal_a"] = float(np.trace(Mq) / s)
     for key in d:
         u = sla.solve_triangular(L, d[key], lower=True, check_finite=False)
         out[f"qrel_{key}"] = float(np.linalg.norm(q_true - s * (E.T @ u)) / np.linalg.norm(q_true))

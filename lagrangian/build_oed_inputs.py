@@ -17,8 +17,14 @@ Three independent options, all applied while streaming the AutInv flat K once:
                    The sensor block becomes [pressure (nt rows); velocity (nt rows)], so the files have
                    block size 2*nt and select_sensors runs on them unchanged (it takes the block size
                    from the K chunk shape).  C_pv is Toeplitz in the a_tensor, C_vv = Gamma_red x I.
-  --w              also write W for standard (parameter-space) A-optimality: the control-point
-                   quadrature of G G^* (see build_control_tensors.py); f_A = tr[K_S^-1 W_S W_S^T].
+                   Validation reference only: the default route is select_velocity.py on the
+                   pressure-only files (same objective, pressure-sized factors; VELOCITY_SCHUR.md).
+  --w              APPROXIMATION, not used by oed_run.py: W for a control-point quadrature of G G^*
+                   (see build_control_tensors.py), f_A ~ tr[K_S^-1 W_S W_S^T].  The quadrature is not
+                   converged in the number of control nodes (the ranking of two designs flipped
+                   between 128 and 256 nodes), so it must not be used for selection.  Standard
+                   A-optimality uses the exact M = G G^* (build_gram.py / build_m_inputs.py) with
+                   select_velocity.py --objective aoptimal.
 
 Velocity channels are given as positions in the 175-sensor list (subsample_idx_175.csv).
 The baked-in r_sq is stored as attr ``r_sq_baked`` on velocity-conditioned files.
@@ -44,7 +50,8 @@ ap.add_argument("--dtype", default="float32")
 ap.add_argument("--skip-k", action="store_true")
 ap.add_argument("--skip-b", action="store_true")
 ap.add_argument("--paired", action="store_true", help="velocity channel at every candidate (block size 2*nt)")
-ap.add_argument("--w", action="store_true", help="write W_<tag>.h5 for standard A-optimality")
+ap.add_argument("--w", action="store_true",
+                help="write W_<tag>.h5: control-point APPROXIMATION of G G^* (not converged; not for selection)")
 ap.add_argument("--n-control", type=int, default=128, help="control nodes used for W (first n of control_idx)")
 ap.add_argument("--tau-stride", type=int, default=4, help="parameter-time stride of the control quadrature")
 args = ap.parse_args()
