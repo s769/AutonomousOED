@@ -74,6 +74,10 @@ DEFAULTS = {
     "budget": 175,
     "r_sq": 1.0e4,
     "precision": "single",
+    # Standard A (tr K^-1 M) is run in double precision: M has a huge dynamic range and K = I + s C a
+    # condition number up to ~1e8 (Eulerian pressure), and single precision got the gains of
+    # pressure-only standard A wrong by 1-4 % at 100 sensors (420 s).  Costs ~15 % time, 2x GPU memory.
+    "precision_standard_a": "double",
     "evaluate": {"uniform_baseline": True},
     "paths": {
         "files": FILES,
@@ -142,10 +146,11 @@ def resolve(user_cfg, exists=os.path.exists):
         raise ConfigError("criterion must be A or D")
     if cfg["pressure"] not in ("eulerian", "lagrangian"):
         raise ConfigError("pressure must be eulerian or lagrangian")
-    if cfg["precision"] not in ("single", "double"):
+    if cfg["precision"] not in ("single", "double") or cfg["precision_standard_a"] not in ("single", "double"):
         raise ConfigError("precision must be single or double")
     goal = bool(cfg["goal_oriented"])
     objective = OBJECTIVE[(crit, goal)]
+    precision = cfg["precision_standard_a"] if objective == "aoptimal" else cfg["precision"]
     eul = cfg["pressure"] == "eulerian"
     nt = int(cfg["obs_window_steps"] or NT_FULL)
     if not 0 < nt <= NT_FULL:
@@ -235,7 +240,7 @@ def resolve(user_cfg, exists=os.path.exists):
     name = cfg["name"] or f"{objective}_{tag}" + (f"_eval{vtag}" if vel and not conditioned else "")
     design = f"{out}/designs/{objective}_{tag}.txt"
     select = ["select_velocity.py" if use_sv else "select_sensors.py", K, str(int(cfg["budget"])),
-              "--r_sq", repr(float(cfg["r_sq"])), "--precision", cfg["precision"], "--objective", objective,
+              "--r_sq", repr(float(cfg["r_sq"])), "--precision", precision, "--objective", objective,
               "--checkpoint_file", design, "--verbose"]
     if use_sv:
         select += ["--velocity", "paired" if paired else "none"]
@@ -256,8 +261,9 @@ def resolve(user_cfg, exists=os.path.exists):
     #   select_velocity.py: Kt and Lt (plus Mt and Q for standard A), Bt and E0 (budget*block x 8820)
     #   for the goal objectives, plus lag tensors, Gamma_q factors and scoring scratch.  Measured
     #   (16 ranks, fp32): paired D 17.5 GB at 175 x 256 and 16.5 GB at 100 x 420; paired goal D
-    #   23.6 GB at 175 x 256 and 22.2 GB at 100 x 420.
-    bytes_ = 4 if cfg["precision"] == "single" else 8
+    #   23.6 GB at 175 x 256 and 22.2 GB at 100 x 420; paired standard A 33.7 GB (fp32) and 63.4 GB
+    #   (fp64) at 102 x 420.
+    bytes_ = 4 if precision == "single" else 8
     factor_gb = (int(cfg["budget"]) * block) ** 2 * bytes_ / 1e9
     if use_sv:
         rows_gb = int(cfg["budget"]) * block * 8820 * bytes_ / 1e9
@@ -284,7 +290,7 @@ def resolve(user_cfg, exists=os.path.exists):
         "velocity_channels": vel, "selection_conditioned_on_velocity": conditioned,
         "native_eulerian_inputs": native, "input_tag": in_tag, "K": K, "B": B, "A_inv": Ainv,
         "M": M if objective == "aoptimal" else None, "selector": select[0],
-        "block_rows": block, "budget": int(cfg["budget"]), "design": design,
+        "block_rows": block, "budget": int(cfg["budget"]), "precision": precision, "design": design,
         "eval_json": f"{out}/eval_{name}.json", "out": out,
         "gpu_factor_gb": round(factor_gb, 1), "gpu_peak_gb_estimate": round(peak_gb, 1),
         "constraint": constraint, "notes": notes,

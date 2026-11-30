@@ -944,6 +944,11 @@ def main(argv=None):
               f"{' (Lagrangian pressure)' if args.lagrangian else ''}: {n} candidates, nt={nt}, budget={budget}, "
               f"r_sq={s:g}, {args.precision} precision, {size} rank(s) ---", flush=True)
 
+    if rank == 0 and stda and args.precision == "single":
+        print("Note: standard A in single precision is only reliable while K is well conditioned (paired "
+              "velocity: gains to ~1e-4 at 100 sensors; pressure-only Eulerian 420 s: off by 1-4 %). "
+              "--precision double is the safe choice.", flush=True)
+
     # ---- restart: rebuild the retained state from the sensor list ------------------------------
     if S0:
         t0 = time.time()

@@ -120,6 +120,15 @@ def test_standard_a_is_exact(tmp_path):
     sel = p["commands"]["select"]
     assert sel[0] == "select_velocity.py" and sel[sel.index("--velocity") + 1] == "none"
     assert sel[sel.index("--h5_store_M") + 1] == p["M"] and "--h5_store_G" not in sel
+    # standard A runs in double precision by default (the other objectives stay single)
+    assert sel[sel.index("--precision") + 1] == "double" == p["precision"]
+    assert p["constraint"] == "gpu&hbm80g"  # 175 x 420: four double-precision (k nt)^2 matrices
+    q = plan(tmp_path, existing=("M_eul_nt420_2d.h5",), criterion="A", goal_oriented=False, budget=100,
+             obs_window_steps=256, pressure="lagrangian")
+    assert q["constraint"] == "gpu" and q["gpu_peak_gb_estimate"] < 36
+    q = plan(tmp_path, criterion="A", goal_oriented=False, precision_standard_a="single")
+    assert q["commands"]["select"][q["commands"]["select"].index("--precision") + 1] == "single"
+    assert plan(tmp_path, criterion="D", goal_oriented=True)["precision"] == "single"
     assert "--no-w" in p["commands"]["evaluate"] and "--n-control" not in p["commands"]["evaluate"]
     # the primary file is built by build_gram.py, not by the driver
     p = plan(tmp_path, criterion="A", goal_oriented=False)
