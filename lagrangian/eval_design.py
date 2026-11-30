@@ -1,0 +1,126 @@
+#!/usr/bin/env python
+"""Evaluate sensor designs on the Lagrangian 600-candidate Cascadia problem (CPU, fp64).
+
+For a pressure design S (ids in the 600-candidate list), optional fixed velocity
+channels V (positions in the 175-sensor list) and optional observation window
+nt_obs < 420, form the joint data-space Hessian K = I + s C and report
+  * logdet K                  (regular D-optimal objective, joint)
+  * f_goal = -logdet(I - (s Gamma_q)^{-1} H^T K^{-1} H),  H = s B     (goal-oriented D)
+  * QoI posterior variance fraction  tr(Gamma_q,post)/tr(Gamma_q)
+  * relative QoI MAP error ||q_true - q_map|| / ||q_true|| for noisy and clean data
+QoI window is always the full 420 s; B keeps all QoI columns.
+Matches AutInv compute_map_mp (q_map = s B^T K^{-1} d) -- validated on the 175 set.
+"""
+import argparse, json, time
+import multiprocessing as mp
+import numpy as np
+import h5py
+import scipy.linalg as sla
+from scipy.linalg import lapack
+import lagr_common as lc
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--design", action="append", required=True,
+                help="name=path[:k]  (first column = sensor ids, first k rows) or name=uniform175")
+ap.add_argument("--vel-set", type=int, nargs="*", default=[])
+ap.add_argument("--nt-obs", type=int, default=None)
+ap.add_argument("--scale", type=float, default=1e4)
+ap.add_argument("--k-flat", default=lc.FILES + "/K_prior_4_lagrangian.h5")
+ap.add_argument("--workers", type=int, default=32)
+ap.add_argument("--out", required=True)
+args = ap.parse_args()
+NT, NS = 420, 600
+N = NS * NT
+nt = args.nt_obs or NT
+s = args.scale
+t00 = time.time()
+
+
+def log(*a):
+    print(f"[{time.time() - t00:7.1f}s]", *a, flush=True)
+
+
+pos = np.loadtxt(lc.POS175, dtype=int)
+Vset = np.asarray(args.vel_set, dtype=int)
+Vd = lc.FILES + "/acoustic-elastic-coupled-mw/"
+dp_all = {"noisy": lc.read_vec(Vd + "Fm_true_lagrangian_600_sensors_noisy.h5"), "clean": lc.read_vec(Vd + "Fm_true_lagrangian_600_sensors.h5")}
+dv_all = {"noisy": lc.read_vec(Vd + "aug_obs_vec_noisy.h5"), "clean": lc.read_vec(Vd + "aug_obs_vec.h5")}
+q_true = lc.read_vec(lc.CFS + "/acoustic-elastic-coupled-mw/F_qm_true.h5")
+nq = q_true.size
+aq = np.load(lc.OUT + "/aq_tensor_600_sensors.npz")["aq_tensor"]
+with h5py.File(lc.FILES + "/Kq_prior_4.h5", "r") as h:
+    Gq = h["mat"][:].reshape(nq, nq)
+with h5py.File(lc.FILES + "/Kq_inv_prior4_1e4_2d.h5", "r") as h:
+    Ainv = h["K_matrix"][:] * (1e4 / s)  # stored as (1e4 Gamma_q)^{-1}
+if len(Vset):
+    a600 = np.load(lc.FILES + "/a_tensor_600_sensors.npz")["a_tensor"][:, pos[Vset], :]
+    idx600 = np.loadtxt(lc.IDX600, dtype=np.int64)
+    with h5py.File(lc.FILES + "/gamma_rstar_175_sensors.h5", "r") as h:
+        gm = h["mat"]
+        g_rows = np.empty((NS, len(Vset)))
+        for i in np.argsort(idx600):
+            g_rows[i] = gm[idx600[i], :][Vset]
+    a600 = a600 - lc.rho_g() * g_rows[:, :, None]  # Lagrangian
+    gVV = g_rows[pos[Vset], :]
+
+
+def read_row(i):
+    with h5py.File(args.k_flat, "r") as h:
+        return h["mat"][(i * NT) * N:(i * NT + nt) * N].reshape(nt, NS, NT)[:, :, :nt]
+
+
+def evaluate(name, S):
+    S = np.asarray(S, dtype=int)
+    k, kv = len(S), len(Vset)
+    n = (k + kv) * nt
+    K = np.empty((n, n), order="F")
+    with mp.get_context("fork").Pool(args.workers) as pool:
+        for a, blk in enumerate(pool.imap(read_row, S.tolist(), chunksize=1)):
+            K[a * nt:(a + 1) * nt, :k * nt] = blk[:, S, :].reshape(nt, k * nt)
+    B = np.empty((n, nq))
+    with h5py.File(lc.FILES + "/GFqs_prior_4_2d.h5", "r") as h:
+        Bd = h["B"]
+        for a, i in enumerate(S):
+            B[a * nt:(a + 1) * nt] = Bd[i * NT:i * NT + nt, :]
+    B[:k * nt] -= lc.lagrangian_b_correction(aq, S, nt_obs=nt)
+    rows_p = (S[:, None] * NT + np.arange(nt)[None, :]).reshape(-1)
+    d = {key: dp_all[key][rows_p] for key in dp_all}
+    if kv:
+        Cpv = lc.pv_block_matrix(a600, S, np.arange(kv), nt_obs=nt)
+        K[:k * nt, k * nt:] = Cpv
+        K[k * nt:, :k * nt] = Cpv.T
+        K[k * nt:, k * nt:] = np.kron(gVV, np.eye(nt))
+        B[k * nt:] = lc.qv_block_matrix(aq[:, pos, :], Vset, nt_obs=nt)
+        rows_v = (pos[Vset][:, None] * NT + np.arange(nt)[None, :]).reshape(-1)
+        d = {key: np.concatenate([d[key], dv_all[key][rows_v]]) for key in d}
+    K *= s
+    K.reshape(-1, order="A")[:: n + 1] += 1.0
+    L, info = lapack.dpotrf(K, lower=1, overwrite_a=1)
+    assert info == 0, info
+    out = {"name": name, "k": int(k), "vel_set": Vset.tolist(), "nt_obs": nt, "scale": s,
+           "logdet_K": float(2 * np.log(L.diagonal()).sum())}
+    E = sla.solve_triangular(L, B, lower=True, overwrite_b=True, check_finite=False)  # L^{-1} B
+    Mq = s * (E.T @ E)  # = Gamma_q - Gamma_q,post
+    out["qoi_var_frac"] = float((np.trace(Gq) - np.trace(Mq)) / np.trace(Gq))
+    sign, lad = np.linalg.slogdet(np.eye(nq) - Ainv @ (s * s * (E.T @ E)))
+    out["f_goal"] = float(-lad) if sign > 0 else float("nan")
+    for key in d:
+        u = sla.solve_triangular(L, d[key], lower=True, check_finite=False)
+        out[f"qrel_{key}"] = float(np.linalg.norm(q_true - s * (E.T @ u)) / np.linalg.norm(q_true))
+    log(json.dumps(out))
+    return out
+
+
+results = []
+for spec in args.design:
+    name, path = spec.split("=", 1)
+    if path == "uniform175":
+        S = pos
+    else:
+        kk = None
+        if ":" in path:
+            path, kk = path.rsplit(":", 1)
+        S = np.loadtxt(path, usecols=0, ndmin=1).astype(int)[: int(kk) if kk else None]
+    results.append(evaluate(name, S))
+    json.dump(results, open(args.out, "w"), indent=1)
+log("wrote", args.out)
