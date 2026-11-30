@@ -285,3 +285,35 @@ def test_cli_rejects_paired_block_files_and_wrong_pressure_type(synth, tmp_path)
         h["K_matrix"].attrs["paired"] = 1
     with pytest.raises(SystemExit):
         sv.main([str(tmp_path / "K.h5"), "2", "--r_sq", "30", "--no_mpi", "--device", "cpu", "--velocity", "none"])
+
+
+def test_read_chunked_matches_plain_slicing(tmp_path):
+    import h5py
+
+    x = np.random.default_rng(3).standard_normal((10, 14))
+    with h5py.File(tmp_path / "x.h5", "w") as h:
+        h.create_dataset("c", data=x, chunks=(4, 5))
+        h.create_dataset("n", data=x)
+    with h5py.File(tmp_path / "x.h5", "r") as h:
+        for r0, r1, c0, c1 in ((0, 10, 0, 14), (4, 8, 5, 10), (3, 9, 2, 13), (8, 10, 10, 14), (1, 2, 6, 7)):
+            for name in ("c", "n"):
+                assert np.array_equal(sv.read_chunked(h[name], r0, r1, c0, c1), x[r0:r1, c0:c1])
+        assert sv.read_chunked(h["c"], 0, 4, 0, 5, np.float32).dtype == np.float32
+
+
+def test_cholesky_fp64_arith():
+    """Blocked factorisation with fp64 arithmetic on fp32 storage: equals the fp64 factor to rounding."""
+    rng = np.random.default_rng(5)
+    x = rng.standard_normal((70, 90))
+    K64 = np.eye(70) + 1e4 * x @ np.diag(np.logspace(-6, 0, 90)) @ x.T
+    K32 = torch.as_tensor(K64, dtype=torch.float32)
+    ref = torch.linalg.cholesky(K32.double())
+    for nb, cb in ((16, 8), (16, 64), (100, 100)):
+        L, logdet = sv.cholesky_fp64_arith(K32, nb=nb, cb=cb)
+        assert L.dtype == torch.float32 and float(L.triu(1).abs().max()) == 0.0
+        assert float((L.double() - ref).abs().max() / ref.abs().max()) < 2e-5  # stored columns are fp32
+        assert float((L.double() @ L.double().T - K32.double()).norm() / K32.double().norm()) < 1e-7
+        assert abs(logdet - float(torch.linalg.slogdet(K32.double())[1])) < 1e-4
+    upper_junk = K32.clone()
+    upper_junk[0, -1] = 123.0  # only the lower triangle is read
+    assert torch.equal(sv.cholesky_fp64_arith(upper_junk, nb=16)[0], sv.cholesky_fp64_arith(K32, nb=16)[0])

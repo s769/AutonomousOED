@@ -94,6 +94,37 @@ def lower_solve(L, B):
     return torch.linalg.solve_triangular(L, B, upper=False)
 
 
+def cholesky_fp64_arith(K, nb=2048, cb=4096):
+    """Lower Cholesky factor of a single-precision SPD matrix, computed in double precision
+    arithmetic and stored in single precision.  Returns (L, log det K).
+
+    K = I + s C has eigenvalues from 1 (the noise floor) to ~1e5 here, so the backward error of a
+    single-precision factorisation (measured 3e-7 |K| for cuSOLVER spotrf) is not small against the
+    noise floor: E0 = L^-1 (s B) came out wrong by 2e-3 and the goal-A value by 5e-4 at 14 sensors.
+    With double-precision accumulation of the block columns (left-looking; products of the stored
+    single-precision columns are exact in double) only the rounding of the stored entries is left:
+    3e-8 |K| backward, E0 to 2e-5, goal-A value to 3e-6 -- the same as a full double-precision
+    factorisation of the stored K, without its 2 n^2 extra words, at ~2.5x the time of spotrf.
+    Only the lower triangle of K is read."""
+    n = K.shape[0]
+    L = torch.empty_like(K)
+    f64 = torch.float64
+    logdet = 0.0
+    for j0 in range(0, n, nb):
+        j1 = min(n, j0 + nb)
+        col = K[j0:, j0:j1].to(f64)
+        for c0 in range(0, j0, cb):
+            c1 = min(j0, c0 + cb)
+            col.addmm_(L[j0:, c0:c1].to(f64), L[j0:j1, c0:c1].to(f64).T, alpha=-1.0)
+        Ljj = torch.linalg.cholesky(col[: j1 - j0])
+        logdet += float(2.0 * torch.log(Ljj.diagonal()).sum())
+        L[:j0, j0:j1] = 0
+        L[j0:j1, j0:j1] = Ljj
+        if j1 < n:
+            L[j1:, j0:j1] = torch.linalg.solve_triangular(Ljj, col[j1 - j0 :].T, upper=False).T
+    return L, logdet
+
+
 def _two_sided_solve_(L, A, block=4096):
     """A <- L^-1 A L^-T in place, in column / row panels (bounds the temporaries)."""
     n = A.shape[0]
@@ -214,6 +245,25 @@ class DenseProblem(Problem):
         return self.B[c * self.nt : (c + 1) * self.nt]
 
 
+def read_chunked(d, r0, r1, c0, c1, dtype=None):
+    """d[r0:r1, c0:c1] read one HDF5 chunk at a time.
+
+    With the chunk cache off, a hyperslab that spans several chunks side by side is fetched row by
+    row (one small read per row and chunk; measured 6-9 s for a 420 x 38-chunk row block of the
+    rebuilt Eulerian K against 5 ms per whole chunk), so every chunk is read on its own instead."""
+    out = np.empty((r1 - r0, c1 - c0), dtype=d.dtype if dtype is None else dtype)
+    if d.chunks is None:
+        out[...] = d[r0:r1, c0:c1]
+        return out
+    cr, cc = d.chunks
+    for a in range(r0 // cr * cr, r1, cr):
+        ra, rb = max(a, r0), min(a + cr, r1)
+        for b in range(c0 // cc * cc, c1, cc):
+            ca, cb = max(b, c0), min(b + cc, c1)
+            out[ra - r0 : rb - r0, ca - c0 : cb - c0] = d[ra:rb, ca:cb]
+    return out
+
+
 class H5Problem(Problem):
     """Operators in the 2-D chunked HDF5 layout of select_sensors.py (K_matrix / M_matrix (N, N) with
     chunks (nt, nt); B (N, nqt)), read through a per-rank host cache: for its own candidates
@@ -255,7 +305,7 @@ class H5Problem(Problem):
             if self.db.shape[0] != self.dk.shape[0]:
                 raise ValueError(f"{b_path}: B rows {self.db.shape[0]} != K rows {self.dk.shape[0]}")
             self.nqt = int(self.db.shape[1])
-            self.b = self.db[self.lo * nt : self.hi * nt, :] if self.hi > self.lo else None
+            self.b = read_chunked(self.db, self.lo * nt, self.hi * nt, 0, self.nqt) if self.hi > self.lo else None
         self._stage = None
 
     def _read_diag(self, d):
@@ -270,8 +320,8 @@ class H5Problem(Problem):
         nt = self.nt
         if self.hi <= self.lo:
             return np.empty((0, nt, nt), dtype=self.np_dt)
-        blk = d[j * nt : (j + 1) * nt, self.lo * nt : self.hi * nt]
-        return np.ascontiguousarray(blk.reshape(nt, self.hi - self.lo, nt).transpose(1, 0, 2), dtype=self.np_dt)
+        blk = read_chunked(d, j * nt, (j + 1) * nt, self.lo * nt, self.hi * nt, self.np_dt)
+        return np.ascontiguousarray(blk.reshape(nt, self.hi - self.lo, nt).transpose(1, 0, 2))
 
     def register(self, c):
         self.kc.append(self._row_block(self.dk, c))
@@ -320,7 +370,7 @@ class H5Problem(Problem):
         nt = self.nt
         if self.lo <= c < self.hi:
             return self._to_dev(self.b[(c - self.lo) * nt : (c - self.lo + 1) * nt])
-        return self._to_dev(self.db[c * nt : (c + 1) * nt, :])
+        return self._to_dev(read_chunked(self.db, c * nt, (c + 1) * nt, 0, self.nqt))
 
     def host_cache_gb(self):
         tot = self.kd.nbytes + sum(x.nbytes for x in self.kc)
@@ -350,7 +400,8 @@ class GreedyState:
     matrices are fp64) rather than functions of the fp32 factor; in fp64 the two agree to round-off.
     """
 
-    def __init__(self, prob, objective, velocity="paired", dtype=torch.float32):
+    def __init__(self, prob, objective, velocity="paired", dtype=torch.float32, factor64=True):
+        self.factor64 = bool(factor64)  # single precision: factor Kt with double-precision arithmetic
         if objective not in OBJECTIVES:
             raise ValueError(f"objective must be one of {OBJECTIVES}")
         if velocity not in ("none", "paired"):
@@ -406,7 +457,9 @@ class GreedyState:
         self._drop_factors()
         p, s, nt, sd, k = self.p, self.s, self.nt, self.sd, len(self.S)
         self.S_t = torch.as_tensor(self.S, dtype=torch.long, device=self.dev)
-        if k:
+        if k and self.dt == torch.float32 and self.factor64:
+            self.Lt, self.logdet_kt = cholesky_fp64_arith(self.Kt)
+        elif k:
             # F-ordered copy of the symmetric Kt: the factorisation then runs in place.
             self.Lt = self.Kt.t().clone()
             torch.linalg.cholesky(self.Lt, out=self.Lt)
@@ -529,7 +582,8 @@ class GreedyState:
         if k:
             FN = lower_solve(self.Lt, torch.cat(cols, 1).to(dt))
             Fm = FN[:, :w]
-            Kc = K0 - (Fm.T @ Fm).to(sd)
+            Fd = Fm.to(sd)  # the small Gram matrices are accumulated in fp64
+            Kc = K0 - Fd.T @ Fd
         else:
             Kc = K0
         Lkc, info = torch.linalg.cholesky_ex(0.5 * (Kc + Kc.T))
@@ -564,9 +618,8 @@ class GreedyState:
                     return NEG_INF
         else:
             if k:
-                N = FN[:, w:]
-                X = (Fm.T @ N).to(sd)
-                Rc = M0 - X - X.T + (Fm.T @ (self.Q @ Fm)).to(sd)
+                X = Fd.T @ FN[:, w:].to(sd)
+                Rc = M0 - X - X.T + Fd.T @ (self.Q @ Fm).to(sd)
             else:
                 Rc = M0
             gain = float(torch.cholesky_solve(Rc, Lkc).diagonal().sum())
@@ -738,6 +791,9 @@ def build_parser():
     ap.add_argument("--restart_from", default=None)
     ap.add_argument("--exclude_file", default=None, help="sensor ids (first column) never selected")
     ap.add_argument("--precision", choices=("single", "double"), default="single")
+    ap.add_argument("--factor_arith", choices=("double", "single"), default="double",
+                    help="single precision only: arithmetic of the Cholesky factorisation of the retained Kt "
+                         "(double: accurate against the noise floor, ~2.5x the factorisation time; single: cuSOLVER spotrf)")
     ap.add_argument("--verbose", action="store_true")
     ap.add_argument("--no_mpi", action="store_true", help="run serially without mpi4py")
     ap.add_argument("--device", default=None, help="torch device override (default: one GPU per rank, else cpu)")
@@ -867,7 +923,7 @@ def main(argv=None):
                 abort(f"a_tensor has {vel['a'].shape[2]} lags, fewer than nt = {prob.nt}")
             prob.set_velocity_tensors(**vel)
             del vel
-        state = GreedyState(prob, obj, args.velocity, dtype)
+        state = GreedyState(prob, obj, args.velocity, dtype, factor64=args.factor_arith == "double")
     except SystemExit:
         raise
     except Exception as e:  # noqa: BLE001 - any rank failing to load must stop the whole job
@@ -971,7 +1027,7 @@ def main(argv=None):
         print(f"Saved {len(S)} sensors to {args.checkpoint_file}")
         timing = {"selection_seconds": round(sel_s, 2), "n_start": int(n_start), "n_end": len(S),
                   "n_new": len(S) - n_start, "objective": obj, "velocity": args.velocity, "nt": nt,
-                  "ranks": size, "precision": args.precision, "steps": steps}
+                  "ranks": size, "precision": args.precision, "factor_arith": args.factor_arith, "steps": steps}
         with open(args.checkpoint_file + ".timing.json", "w") as f:
             json.dump(timing, f, indent=1)
         print(f"SELECTION_SECONDS={sel_s:.2f} N_NEW={len(S) - n_start}", flush=True)
