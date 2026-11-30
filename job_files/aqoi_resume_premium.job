@@ -1,0 +1,54 @@
+#!/bin/bash
+#SBATCH --job-name=aqoi175-resume
+#SBATCH --output=/pscratch/sd/s/srvenkat/oed_demo/logs/aqoi175_resume_%j.out
+#SBATCH --error=/pscratch/sd/s/srvenkat/oed_demo/logs/aqoi175_resume_%j.err
+#SBATCH --nodes=8
+#SBATCH --constraint=gpu&hbm80g
+#SBATCH --ntasks-per-node=4
+#SBATCH -c 32
+#SBATCH --gpus-per-task=1
+#SBATCH --gpu-bind=none
+#SBATCH --time=04:00:00
+#SBATCH --qos=premium
+#SBATCH --account=m5080_g
+
+set -euo pipefail
+
+OUTDIR=/global/homes/s/srvenkat/testing/certificates
+REPO=/global/homes/s/srvenkat/AutonomousOED
+K=/pscratch/sd/s/skw/CDS_SHARED/mw-mesh-420s/files/K_prior_4_2d_rebuilt.h5
+B=/pscratch/sd/s/skw/CDS_SHARED/mw-mesh-420s/files/GFqs_prior_4_2d.h5
+CKPT=$OUTDIR/oed175_aqoi_rebuilt_n4.txt
+LOG=$OUTDIR/logs/oed175_aqoi_rebuilt_n8_premium.log
+
+source ~/.bash_profile
+conda activate h5torch-mpi
+export HDF5_USE_FILE_LOCKING=FALSE
+export PYTHONUNBUFFERED=1
+export PYTHONPATH=$REPO:/global/homes/s/srvenkat/.local/perlmutter/python-3.13/26.8.0/lib/python3.11/site-packages:${PYTHONPATH:-}
+cd "$REPO"
+
+n0=$(wc -l < "$CKPT" 2>/dev/null || echo 0)
+echo "[$(date -Is)] aqoi resume premium job=$SLURM_JOB_ID nodes=$SLURM_NNODES from |S|=$n0" | tee -a "$LOG"
+if [ "$n0" -ge 175 ]; then
+  echo "[$(date -Is)] already complete (|S|=$n0); exiting" | tee -a "$LOG"
+  exit 0
+fi
+
+# Snapshot before resume
+cp -f "$CKPT" "${CKPT%.txt}_pre_premium_${SLURM_JOB_ID}.txt"
+
+srun -u -N "$SLURM_NNODES" --ntasks-per-node=4 -c 32 --gpus-per-task=1 --gpu-bind=none --export=ALL \
+  python -u select_sensors.py "$K" 175 \
+    --r_sq 1e4 \
+    --precision single \
+    --objective aqoi \
+    --h5_store_B "$B" \
+    --checkpoint_file "$CKPT" \
+    --restart_from "$CKPT" \
+  2>&1 | tee -a "$LOG"
+
+rc=${PIPESTATUS[0]}
+n1=$(wc -l < "$CKPT" 2>/dev/null || echo 0)
+echo "[$(date -Is)] finished exit=$rc |S|=$n1" | tee -a "$LOG"
+exit "$rc"
