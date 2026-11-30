@@ -26,7 +26,8 @@ import lagr_common as lc
 ap = argparse.ArgumentParser()
 ap.add_argument("--tag", required=True, help="output tag, files are written to <out-dir>/<kind>_<tag>.h5")
 ap.add_argument("--out-dir", default=lc.OUT)
-ap.add_argument("--k-flat", default=lc.FILES + "/K_prior_4_lagrangian.h5")
+ap.add_argument("--k-flat", default=lc.FILES + "/K_prior_4_lagrangian.h5", help="AutInv flat K source (Lagrangian)")
+ap.add_argument("--k-2d", default=None, help="2-D K_matrix source instead of --k-flat; --eulerian defaults to the\n                rebuilt Eulerian K (K_prior_4_2d_rebuilt.h5; K_prior_4_2d.h5 is corrupted)")
 ap.add_argument("--eulerian", action="store_true")
 ap.add_argument("--nt-obs", type=int, default=None)
 ap.add_argument("--vel-set", type=int, nargs="*", default=[])
@@ -37,6 +38,9 @@ ap.add_argument("--skip-k", action="store_true")
 ap.add_argument("--skip-b", action="store_true")
 args = ap.parse_args()
 
+if args.eulerian and args.k_2d is None:
+    args.k_2d = lc.FILES + "/K_prior_4_2d_rebuilt.h5"
+K_SRC = args.k_2d or args.k_flat
 NT = 420
 NS = 600
 N = NS * NT
@@ -115,23 +119,29 @@ if args.skip_k:
 
 
 def work(i):
-    with h5py.File(args.k_flat, "r") as h:
-        blk = h["mat"][(i * NT) * N:(i * NT + nt) * N].reshape(nt, NS, NT)[:, :, :nt].reshape(nt, NS * nt)
+    with h5py.File(K_SRC, "r") as h:
+        if args.k_2d:
+            blk = h["K_matrix"][i * NT:i * NT + nt, :]
+        else:
+            blk = h["mat"][(i * NT) * N:(i * NT + nt) * N]
+    blk = blk.reshape(nt, NS, NT)[:, :, :nt].reshape(nt, NS * nt)
     # NOTE: no BLAS in the forked workers (OpenBLAS threads hang after fork once the parent
     # has used them); the velocity downdate is applied in the parent.
     return i, blk
 
 
-with h5py.File(args.k_flat, "r") as h:
-    at = dict(h["mat"].attrs)
-    assert at["n_obs"] == NS and at["obs_steps"] == NT and at["noise_added"] == 0, at
+with h5py.File(K_SRC, "r") as h:
+    dsrc = h["K_matrix"] if args.k_2d else h["mat"]
+    at = dict(dsrc.attrs)
+    assert dsrc.size == N * N, dsrc.shape
+    assert at.get("n_obs", NS) == NS and at.get("obs_steps", NT) == NT and at.get("noise_added", 0) == 0, at
 out = f"{args.out_dir}/K_{args.tag}_2d.h5"
 UT = None if U is None else np.ascontiguousarray(U.T)
 log("writing", out)
 with h5py.File(out, "w") as h, mp.get_context("fork").Pool(args.workers) as pool:
     d = h.create_dataset("K_matrix", shape=(NS * nt, NS * nt), dtype=args.dtype, chunks=(nt, nt))
     d.attrs.update(n_obs=NS, obs_steps=nt, reindex=1, factorized=0, prior_scale=1.0, noise_added=0,
-                   source=args.k_flat, vel_set=np.asarray(args.vel_set, dtype=np.int64), r_sq_baked=(s if args.vel_set else 0.0))
+                   source=K_SRC, lagrangian=int(not args.eulerian), vel_set=np.asarray(args.vel_set, dtype=np.int64), r_sq_baked=(s if args.vel_set else 0.0))
     for c, (i, blk) in enumerate(pool.imap(work, range(NS), chunksize=1)):
         if U is not None:
             blk = blk - U[i * nt:(i + 1) * nt] @ UT

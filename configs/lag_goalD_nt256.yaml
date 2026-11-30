@@ -1,0 +1,5 @@
+# Goal-oriented D-optimal, Lagrangian pressure, observe 256 steps and predict the 420-step QoI window
+criterion: D
+goal_oriented: true
+pressure: lagrangian
+obs_window_steps: 256

@@ -1,0 +1,4 @@
+# Standard D-optimal, Eulerian pressure, full window (reference: designs/rebuilt_175/regular_dopt_175.txt)
+criterion: D
+goal_oriented: false
+pressure: eulerian

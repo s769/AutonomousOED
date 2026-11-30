@@ -1,0 +1,8 @@
+# As lag_goalD_nt256, with 20 always-on velocity channels; pressure selection conditioned on them
+criterion: D
+goal_oriented: true
+pressure: lagrangian
+obs_window_steps: 256
+velocity:
+  channels: 20
+  condition_selection: true

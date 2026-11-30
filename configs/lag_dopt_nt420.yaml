@@ -1,0 +1,4 @@
+# Standard D-optimal, Lagrangian pressure, full window
+criterion: D
+goal_oriented: false
+pressure: lagrangian

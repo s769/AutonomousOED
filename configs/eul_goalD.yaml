@@ -1,0 +1,4 @@
+# Goal-oriented D-optimal, Eulerian pressure, full window (reference: designs/rebuilt_175/qoi_dopt_175.txt)
+criterion: D
+goal_oriented: true
+pressure: eulerian

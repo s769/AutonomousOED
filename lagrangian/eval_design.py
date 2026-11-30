@@ -1,5 +1,8 @@
 #!/usr/bin/env python
-"""Evaluate sensor designs on the Lagrangian 600-candidate Cascadia problem (CPU, fp64).
+"""Evaluate sensor designs on the 600-candidate Cascadia problem (CPU, fp64).
+
+Lagrangian pressure by default; --eulerian uses the rebuilt Eulerian K (K_prior_4_2d_rebuilt.h5)
+and the Eulerian observation vectors, with no Lagrangian corrections.
 
 For a pressure design S (ids in the 600-candidate list), optional fixed velocity
 channels V (positions in the 175-sensor list) and optional observation window
@@ -25,7 +28,9 @@ ap.add_argument("--design", action="append", required=True,
 ap.add_argument("--vel-set", type=int, nargs="*", default=[])
 ap.add_argument("--nt-obs", type=int, default=None)
 ap.add_argument("--scale", type=float, default=1e4)
-ap.add_argument("--k-flat", default=lc.FILES + "/K_prior_4_lagrangian.h5")
+ap.add_argument("--eulerian", action="store_true", help="Eulerian pressure (rebuilt 2-D K, no Lagrangian corrections)")
+ap.add_argument("--k-flat", default=lc.FILES + "/K_prior_4_lagrangian.h5", help="AutInv flat K (Lagrangian runs)")
+ap.add_argument("--k-2d", default=lc.FILES + "/K_prior_4_2d_rebuilt.h5", help="2-D K_matrix file (Eulerian runs)")
 ap.add_argument("--workers", type=int, default=32)
 ap.add_argument("--out", required=True)
 args = ap.parse_args()
@@ -43,7 +48,10 @@ def log(*a):
 pos = np.loadtxt(lc.POS175, dtype=int)
 Vset = np.asarray(args.vel_set, dtype=int)
 Vd = lc.FILES + "/acoustic-elastic-coupled-mw/"
-dp_all = {"noisy": lc.read_vec(Vd + "Fm_true_lagrangian_600_sensors_noisy.h5"), "clean": lc.read_vec(Vd + "Fm_true_lagrangian_600_sensors.h5")}
+if args.eulerian:
+    dp_all = {"noisy": lc.read_vec(Vd + "Fm_true_600_sensors_noisy.h5"), "clean": lc.read_vec(Vd + "Fm_true.h5")}
+else:
+    dp_all = {"noisy": lc.read_vec(Vd + "Fm_true_lagrangian_600_sensors_noisy.h5"), "clean": lc.read_vec(Vd + "Fm_true_lagrangian_600_sensors.h5")}
 dv_all = {"noisy": lc.read_vec(Vd + "aug_obs_vec_noisy.h5"), "clean": lc.read_vec(Vd + "aug_obs_vec.h5")}
 q_true = lc.read_vec(lc.CFS + "/acoustic-elastic-coupled-mw/F_qm_true.h5")
 nq = q_true.size
@@ -60,11 +68,15 @@ if len(Vset):
         g_rows = np.empty((NS, len(Vset)))
         for i in np.argsort(idx600):
             g_rows[i] = gm[idx600[i], :][Vset]
-    a600 = a600 - lc.rho_g() * g_rows[:, :, None]  # Lagrangian
+    if not args.eulerian:
+        a600 = a600 - lc.rho_g() * g_rows[:, :, None]  # Lagrangian
     gVV = g_rows[pos[Vset], :]
 
 
 def read_row(i):
+    if args.eulerian:
+        with h5py.File(args.k_2d, "r") as h:
+            return h["K_matrix"][i * NT:i * NT + nt, :].reshape(nt, NS, NT)[:, :, :nt]
     with h5py.File(args.k_flat, "r") as h:
         return h["mat"][(i * NT) * N:(i * NT + nt) * N].reshape(nt, NS, NT)[:, :, :nt]
 
@@ -82,7 +94,8 @@ def evaluate(name, S):
         Bd = h["B"]
         for a, i in enumerate(S):
             B[a * nt:(a + 1) * nt] = Bd[i * NT:i * NT + nt, :]
-    B[:k * nt] -= lc.lagrangian_b_correction(aq, S, nt_obs=nt)
+    if not args.eulerian:
+        B[:k * nt] -= lc.lagrangian_b_correction(aq, S, nt_obs=nt)
     rows_p = (S[:, None] * NT + np.arange(nt)[None, :]).reshape(-1)
     d = {key: dp_all[key][rows_p] for key in dp_all}
     if kv:
@@ -98,6 +111,7 @@ def evaluate(name, S):
     L, info = lapack.dpotrf(K, lower=1, overwrite_a=1)
     assert info == 0, info
     out = {"name": name, "k": int(k), "vel_set": Vset.tolist(), "nt_obs": nt, "scale": s,
+           "pressure": "eulerian" if args.eulerian else "lagrangian",
            "logdet_K": float(2 * np.log(L.diagonal()).sum())}
     E = sla.solve_triangular(L, B, lower=True, overwrite_b=True, check_finite=False)  # L^{-1} B
     Mq = s * (E.T @ E)  # = Gamma_q - Gamma_q,post

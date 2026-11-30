@@ -1,0 +1,8 @@
+# Goal-oriented A-optimal, Lagrangian pressure, 256-step window, conditioned on 20 velocity channels
+criterion: A
+goal_oriented: true
+pressure: lagrangian
+obs_window_steps: 256
+velocity:
+  channels: 20
+  condition_selection: true
