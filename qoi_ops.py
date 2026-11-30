@@ -28,13 +28,16 @@ def fill_h_submatrix_pinned(B_np, Nt, S_indices, candidate_idx, dest_view):
 
 
 def assemble_candidate_cholesky(L_temp, L_S, L_inv_K_Si, L_block, k, Nt):
-    """Assemble L for S ∪ {candidate} from maintained L_S and Schur-update pieces."""
+    """Assemble L for S ∪ {candidate} from maintained L_S and Schur-update pieces.
+
+    L_S may be a leading principal view / larger factor workspace of size >= k*Nt.
+    """
     if k == 0:
         L_temp[:Nt, :Nt].copy_(L_block)
         return
     k_nt = k * Nt
     temp_size = (k + 1) * Nt
-    L_temp[:k_nt, :k_nt].copy_(L_S)
+    L_temp[:k_nt, :k_nt].copy_(L_S[:k_nt, :k_nt])
     L_temp[k_nt:temp_size, :k_nt].copy_(L_inv_K_Si.T)
     L_temp[k_nt:temp_size, k_nt:temp_size].copy_(L_block)
 
@@ -48,9 +51,16 @@ def compute_goal_score(
     X,
     M_core,
     temp_size,
+    A_inv_f64=None,
+    identity_f64=None,
+    M_core_f64=None,
+    M_inner_f64=None,
 ):
     """
     Evaluate -log|M_inner| for candidate set encoded in L_temp and H_temp.
+
+    Same path as select_sensors: H *= r_sq, X = K^{-1} H via cholesky_solve,
+    M_core = H.T @ X, then slogdet(I - A_inv @ M_core) in fp64.
 
     Returns a scalar tensor on device, or -inf on failure.
     """
@@ -61,13 +71,72 @@ def compute_goal_score(
         H_view.mul_(r_sq)
         torch.cholesky_solve(H_view, L_temp[:temp_size, :temp_size], out=X_view)
         torch.matmul(H_view.T, X_view, out=M_core)
-        M_inner = torch.addmm(identity_nq, A_inv, M_core, beta=1, alpha=-1)
-        sign, logabsdet = torch.linalg.slogdet(M_inner)
-        if sign <= 0 or logabsdet > 0:
+        if (
+            A_inv_f64 is not None
+            and identity_f64 is not None
+            and M_core_f64 is not None
+            and M_inner_f64 is not None
+        ):
+            M_core_f64.copy_(M_core)
+            torch.addmm(
+                identity_f64, A_inv_f64, M_core_f64, beta=1, alpha=-1, out=M_inner_f64
+            )
+            sign, logabsdet = torch.linalg.slogdet(M_inner_f64)
+        else:
+            M_inner = torch.addmm(
+                identity_nq.double(), A_inv.double(), M_core.double(), beta=1, alpha=-1
+            )
+            sign, logabsdet = torch.linalg.slogdet(M_inner)
+        # Match select_sensors: reject non-PD / |M|>1 numerical junk.
+        # Allow tiny positive logabsdet as float noise (was causing false -inf).
+        if sign <= 0:
             return torch.tensor(float("-inf"), device=L_temp.device, dtype=L_temp.dtype)
-        return -(sign * logabsdet)
+        if logabsdet > 1e-6:
+            return torch.tensor(float("-inf"), device=L_temp.device, dtype=L_temp.dtype)
+        return -(sign * logabsdet).to(dtype=L_temp.dtype)
     except torch.linalg.LinAlgError:
         return torch.tensor(float("-inf"), device=L_temp.device, dtype=L_temp.dtype)
+
+
+def make_fp64_slogdet_scratch(a_inv, device=None):
+    """Persistent fp64 Nq×Nq buffers for slogdet without per-call .double() allocs."""
+    if device is None:
+        device = a_inv.device
+    nq = a_inv.shape[0]
+    a_inv_f64 = a_inv.double() if a_inv.dtype != torch.float64 else a_inv
+    return {
+        "A_inv_f64": a_inv_f64,
+        "identity_f64": torch.eye(nq, device=device, dtype=torch.float64),
+        "M_core_f64": torch.empty((nq, nq), device=device, dtype=torch.float64),
+        "M_inner_f64": torch.empty((nq, nq), device=device, dtype=torch.float64),
+    }
+
+
+def _goal_from_m_core(M_core, a_inv, identity_nq, fp64_scratch=None):
+    """Compute -log|I - A_inv @ M_core|; returns Python float or -inf."""
+    if fp64_scratch is not None:
+        M_core_f64 = fp64_scratch["M_core_f64"]
+        M_inner_f64 = fp64_scratch["M_inner_f64"]
+        M_core_f64.copy_(M_core)
+        torch.addmm(
+            fp64_scratch["identity_f64"],
+            fp64_scratch["A_inv_f64"],
+            M_core_f64,
+            beta=1,
+            alpha=-1,
+            out=M_inner_f64,
+        )
+        sign, logabsdet = torch.linalg.slogdet(M_inner_f64)
+    else:
+        M_inner = torch.addmm(
+            identity_nq.double(), a_inv.double(), M_core.double(), beta=1, alpha=-1
+        )
+        sign, logabsdet = torch.linalg.slogdet(M_inner)
+    if sign <= 0:
+        return float("-inf")
+    if logabsdet > 1e-6:
+        return float("-inf")
+    return float(-(sign * logabsdet).item())
 
 
 def evaluate_config(
@@ -82,6 +151,7 @@ def evaluate_config(
     build_k_fn,
     a_inv=None,
     identity_nq=None,
+    fp64_scratch=None,
 ):
     """
     Evaluate both D-optimal and goal-oriented objectives for a sensor configuration.
@@ -89,7 +159,8 @@ def evaluate_config(
     build_k_fn(h5_dset, Nt, S_indices, device, r_sq, dtype) -> K_S tensor
 
     a_inv and identity_nq may be pre-uploaded device tensors reused across calls;
-    when omitted they are built from A_inv_np on each call.
+    when omitted they are built from A_inv_np on each call. Pass fp64_scratch from
+    make_fp64_slogdet_scratch to avoid per-call Nq×Nq .double() allocations.
     """
     K_S = build_k_fn(h5_k, Nt, config, device, r_sq, dtype)
 
@@ -105,10 +176,12 @@ def evaluate_config(
             if jitter_factor > 0:
                 K_S_temp = K_S.clone()
                 K_S_temp.diagonal().add_(jitter_factor * max_diag)
-                L_S = torch.linalg.cholesky(K_S_temp)
-                del K_S_temp
+                # In-place factor to avoid a second full m×m allocation.
+                torch.linalg.cholesky(K_S_temp, out=K_S_temp)
+                L_S = K_S_temp
             else:
-                L_S = torch.linalg.cholesky(K_S)
+                torch.linalg.cholesky(K_S, out=K_S)
+                L_S = K_S
             break
         except torch.linalg.LinAlgError as e:
             import re
@@ -120,9 +193,10 @@ def evaluate_config(
                 bad_sensor_idx = (minor_order - 1) // Nt
             continue
 
-    del K_S
-
     if L_S is None:
+        del K_S
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
         return -np.inf, -np.inf, bad_sensor_idx
 
     reg_obj = 2 * torch.sum(torch.log(torch.diag(L_S))).item()
@@ -133,56 +207,78 @@ def evaluate_config(
         identity_nq = torch.eye(a_inv.shape[0], device=device, dtype=dtype)
 
     H_S = get_h_submatrix(B_np, Nt, config, device, dtype)
-    H_S.mul_(r_sq)
+    X = torch.empty_like(H_S)
+    M_core = torch.empty(
+        (a_inv.shape[0], a_inv.shape[0]), dtype=dtype, device=device
+    )
+    kwargs = {}
+    if fp64_scratch is not None:
+        kwargs = {
+            "A_inv_f64": fp64_scratch["A_inv_f64"],
+            "identity_f64": fp64_scratch["identity_f64"],
+            "M_core_f64": fp64_scratch["M_core_f64"],
+            "M_inner_f64": fp64_scratch["M_inner_f64"],
+        }
+    score = compute_goal_score(
+        L_S,
+        H_S,
+        a_inv,
+        identity_nq,
+        r_sq,
+        X,
+        M_core,
+        H_S.shape[0],
+        **kwargs,
+    )
+    del H_S, X, L_S, M_core
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
 
-    Y = torch.linalg.solve_triangular(L_S, H_S, upper=False)
-    del H_S, L_S
-
-    M_core = torch.matmul(Y.T, Y)
-    del Y
-
-    M_inner = torch.addmm(identity_nq, a_inv, M_core, beta=1, alpha=-1)
-    del M_core
-
-    sign, logabsdet = torch.linalg.slogdet(M_inner)
-    if sign <= 0 or logabsdet > 0:
+    goal_obj = float(score.item()) if torch.is_tensor(score) else float(score)
+    if not np.isfinite(goal_obj):
         return -np.inf, -np.inf, None
-
-    goal_obj = -(sign * logabsdet).item()
     return reg_obj, goal_obj, None
 
 
-def goal_score_from_factor(L_S, B_np, config, Nt, r_sq, a_inv, identity_nq, device, dtype):
+def goal_score_from_factor(
+    L_S, B_np, config, Nt, r_sq, a_inv, identity_nq, device, dtype, fp64_scratch=None
+):
     """Evaluate the goal-oriented (QOI) objective for a fully-built config.
 
-    L_S is the Cholesky factor of the (already-SPD) full K_S for `config`, as produced
-    by the sequential random-config builder. a_inv and identity_nq are pre-uploaded
-    device tensors. Returns the goal objective, or -inf on failure.
+    Uses the same cholesky_solve path as select_sensors.compute_goal_score
+    (not form Gram Y.T@Y via triangular solves).
     """
-    H_S = get_h_submatrix(B_np, Nt, config, device, dtype)
-    H_S.mul_(r_sq)
-
-    Y = torch.linalg.solve_triangular(L_S, H_S, upper=False)
-    del H_S
-
-    M_core = torch.matmul(Y.T, Y)
-    del Y
-
-    # For random, low-information configs det(M_inner) sits right at ~1, so
-    # single-precision round-off can spuriously trip the guard below to -inf.
-    # These matrices are only Nq x Nq, so evaluate the determinant in float64.
-    M_inner = torch.addmm(
-        identity_nq.double(), a_inv.double(), M_core.double(), beta=1, alpha=-1
+    temp_size = len(config) * Nt
+    nq = a_inv.shape[0]
+    H_temp = get_h_submatrix(B_np, Nt, config, device, dtype)
+    X = torch.empty((temp_size, nq), dtype=dtype, device=device)
+    M_core = torch.empty((nq, nq), dtype=dtype, device=device)
+    kwargs = {}
+    if fp64_scratch is not None:
+        kwargs = {
+            "A_inv_f64": fp64_scratch["A_inv_f64"],
+            "identity_f64": fp64_scratch["identity_f64"],
+            "M_core_f64": fp64_scratch["M_core_f64"],
+            "M_inner_f64": fp64_scratch["M_inner_f64"],
+        }
+    score = compute_goal_score(
+        L_S,
+        H_temp,
+        a_inv,
+        identity_nq,
+        r_sq,
+        X,
+        M_core,
+        temp_size,
+        **kwargs,
     )
-    del M_core
-
-    sign, logabsdet = torch.linalg.slogdet(M_inner)
-    if sign <= 0 or logabsdet > 0:
-        return -np.inf
-    return -(sign * logabsdet).item()
+    val = float(score.item()) if torch.is_tensor(score) else float(score)
+    return val if np.isfinite(val) else float("-inf")
 
 
-def goal_score_from_k(K_S, B_np, config, Nt, r_sq, a_inv, identity_nq, device, dtype):
+def goal_score_from_k(
+    K_S, B_np, config, Nt, r_sq, a_inv, identity_nq, device, dtype, fp64_scratch=None
+):
     """Evaluate the goal-oriented (QOI) objective directly from K_S.
 
     Uses a direct linear solve instead of a Cholesky factor, which is more robust
@@ -192,24 +288,14 @@ def goal_score_from_k(K_S, B_np, config, Nt, r_sq, a_inv, identity_nq, device, d
     H_S.mul_(r_sq)
 
     Y = torch.linalg.solve(K_S, H_S)
-    del H_S
-
-    M_core = torch.matmul(Y.T, Y)
+    M_core = torch.matmul(H_S.T, Y)
     del Y
 
-    M_inner = torch.addmm(
-        identity_nq.double(), a_inv.double(), M_core.double(), beta=1, alpha=-1
-    )
-    del M_core
-
-    sign, logabsdet = torch.linalg.slogdet(M_inner)
-    if sign <= 0 or logabsdet > 0:
-        return -np.inf
-    return -(sign * logabsdet).item()
+    return _goal_from_m_core(M_core, a_inv, identity_nq, fp64_scratch)
 
 
-def allocate_qoi_candidate_buffers(max_size, nq_dim, dtype, device, num_buffers=2):
-    """Pre-allocate double-buffered QOI workspace for pipelined candidate evaluation."""
+def allocate_qoi_candidate_buffers(max_size, nq_dim, dtype, device, num_buffers=1):
+    """Pre-allocate QOI workspace for candidate evaluation (default: single buffer)."""
     return {
         "L_temp": [
             torch.empty((max_size, max_size), dtype=dtype, device=device)
@@ -262,6 +348,7 @@ def score_goal_from_schur_buffers(
     r_sq,
     k,
     nt,
+    fp64_scratch=None,
 ):
     """Evaluate goal score after a Schur complement Cholesky update."""
     temp_size = (k + 1) * nt
@@ -279,6 +366,15 @@ def score_goal_from_schur_buffers(
     qoi_bufs["H_temp"][buf_idx][:temp_size, :].copy_(
         qoi_bufs["pinned_H"][buf_idx][:temp_size, :], non_blocking=True
     )
+    if fp64_scratch is not None:
+        kwargs = {
+            "A_inv_f64": fp64_scratch["A_inv_f64"],
+            "identity_f64": fp64_scratch["identity_f64"],
+            "M_core_f64": fp64_scratch["M_core_f64"],
+            "M_inner_f64": fp64_scratch["M_inner_f64"],
+        }
+    else:
+        kwargs = {}
     return compute_goal_score(
         qoi_bufs["L_temp"][buf_idx],
         qoi_bufs["H_temp"][buf_idx],
@@ -288,4 +384,5 @@ def score_goal_from_schur_buffers(
         qoi_bufs["X"][buf_idx],
         qoi_bufs["M_core"][buf_idx],
         temp_size,
+        **kwargs,
     )

@@ -21,3 +21,10 @@ __pycache__/
 
 scaling_results/
 scaling_results_trip/
+
+# Local figure dumps (animations, cross-eval plots) — do not commit
+figures/local/
+*.mp4
+*.svg
+.venv/
+experiments/**/.venv/

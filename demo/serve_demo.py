@@ -100,10 +100,17 @@ class RepairController(object):
             else:
                 elapsed = 0.0
             log_tail = _log_tail(self.log_path)
-            k = _parse_k(log_tail, self.k)
+            prog = _read_progress(self.data_dir, self.scenario)
+            k = self.k
+            if prog and prog.get("k") is not None:
+                k = int(prog["k"])
+            else:
+                k = _parse_k(log_tail, self.k)
             self.k = k
             msg = self.message
-            if self.state in ("running", "queued", "preparing", "selecting") and log_tail:
+            if prog and self.state in ("running", "selecting"):
+                msg = "Selecting %s / %s" % (k, prog.get("budget") or self.budget)
+            elif self.state in ("running", "queued", "preparing", "selecting") and log_tail:
                 last = [ln for ln in log_tail.splitlines() if ln.strip()]
                 if last:
                     msg = last[-1][:160]
@@ -126,14 +133,29 @@ class RepairController(object):
             return
         if self.state in ("idle", "done", "error", "selecting"):
             return
-        if _log_has(self.log_path, "GO received"):
+        prog = _read_progress(self.data_dir, self.scenario)
+        phase = (prog or {}).get("phase")
+        # Prefer the sidecar: TACC srun often buffers the live log, and an
+        # append-only log can still contain "GO received" from an older run.
+        if phase == "selecting":
             if self.state != "selecting":
                 self.state = "selecting"
                 if self.selection_started is None:
                     self.selection_started = _now()
                 self.message = "Selection running"
             return
-        if _log_has(self.log_path, "READY_FOR_SELECTION"):
+        if phase == "ready":
+            self.state = "ready"
+            self.message = "Ready for selection"
+            return
+        if _log_has_session(self.log_path, "GO received"):
+            if self.state != "selecting":
+                self.state = "selecting"
+                if self.selection_started is None:
+                    self.selection_started = _now()
+                self.message = "Selection running"
+            return
+        if _log_has_session(self.log_path, "READY_FOR_SELECTION"):
             self.state = "ready"
             self.message = "Ready for selection"
 
@@ -189,6 +211,11 @@ class RepairController(object):
             self.log_path = os.path.join(
                 self.data_dir, "repairs", scenario + "_live.log"
             )
+            try:
+                os.makedirs(os.path.dirname(self.log_path), exist_ok=True)
+                open(self.log_path, "wb").close()
+            except OSError:
+                pass
             t = threading.Thread(
                 target=self._run, args=(scenario, job, launch, mode), daemon=True
             )
@@ -244,6 +271,14 @@ class RepairController(object):
                 os.remove(go_file)
             except OSError:
                 pass
+        prog_file = os.path.join(
+            self.data_dir, "repairs", scenario + "_select.txt.progress.json"
+        )
+        if os.path.isfile(prog_file):
+            try:
+                os.remove(prog_file)
+            except OSError:
+                pass
         cmd = [
             "bash",
             launch,
@@ -261,6 +296,9 @@ class RepairController(object):
         k_path = os.environ.get("OED_K", K_DEFAULT)
         if k_path and k_path != K_DEFAULT:
             cmd.extend(["--k", k_path])
+        ref_path = os.environ.get("OED_REFERENCE")
+        if ref_path:
+            cmd.extend(["--reference", ref_path])
         env = os.environ.copy()
         conda = env.get("OED_CONDA") or env.get("CONDA_PREFIX")
         if not conda or not os.path.isfile(os.path.join(conda, "bin", "python")):
@@ -334,18 +372,47 @@ class RepairController(object):
                 self.message = self.error
 
 
-def _log_has(path, needle):
+def _read_progress(data_dir, scenario):
+    if not data_dir or not scenario:
+        return None
+    path = os.path.join(data_dir, "repairs", scenario + "_select.txt.progress.json")
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path) as f:
+            obj = json.load(f)
+    except Exception:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    return obj
+
+
+def _log_session_bytes(path):
+    """Return the current live-repair session only (after the last header)."""
     if not path or not os.path.isfile(path):
-        return False
+        return b""
     try:
         with open(path, "rb") as f:
             f.seek(0, os.SEEK_END)
             size = f.tell()
-            f.seek(max(0, size - 48000), os.SEEK_SET)
+            f.seek(max(0, size - 96000), os.SEEK_SET)
             raw = f.read()
     except Exception:
-        return False
-    return needle.encode("utf-8") in raw
+        return b""
+    marker = b"==== live repair "
+    idx = raw.rfind(marker)
+    if idx >= 0:
+        return raw[idx:]
+    return raw
+
+
+def _log_has(path, needle):
+    return needle.encode("utf-8") in _log_session_bytes(path)
+
+
+def _log_has_session(path, needle):
+    return _log_has(path, needle)
 
 
 def _log_tail(path, n=8):
