@@ -81,7 +81,7 @@ for ci, (tag, obj) in enumerate(combos):
         res = json.load(open(out))
     kf, bf, mf, lag, paired = files(tag)
     goal, stda = obj in ("qoi", "aqoi"), obj == "aoptimal"
-    dtype = torch.float64 if stda else torch.float32  # standard A needs double (see select_velocity.py)
+    dtype = torch.float32  # fp32 storage; select_velocity does the sensitive arithmetic in fp64
     vel = None
     if paired:
         vel = dict(a=sv._load_npz(OUT + "/../a_tensor_600_sensors.npz", "a_tensor"),
