@@ -398,3 +398,32 @@ def test_kt_in_host_memory(synth, objective):
     assert S == ref[0] and max(rel(v, r) for v, r in zip(vals, ref[1][3:])) < 1e-10
     st32 = sv.GreedyState(sy.problem(np.float32), objective, "paired", torch.float32, kt_host=True)
     assert sv.greedy(st32, 4)[0] == ref[0][:4]
+
+
+def test_host_upper_queued_updates():
+    """Queued rank updates of growing leading blocks, applied by flush() or while the panels are read."""
+    rng = np.random.default_rng(11)
+    n = 23
+    K = rng.standard_normal((n, n))
+    K = K + K.T
+    ups = [(rng.standard_normal((m, 2)).astype(np.float32), rng.standard_normal((m, 2)).astype(np.float32), -0.3)
+           for m in (7, 15, 23)]
+    ref = K.astype(np.float32).astype(np.float64)
+    for a, b, al in ups:
+        m = a.shape[0]
+        ref[:m, :m] += al * a.astype(np.float64) @ b.astype(np.float64).T
+    for limit in (0, 1 << 40):  # flush on every call / only when read
+        H = sv.HostUpper(n, torch.float32, torch.device("cpu"))
+        H.A.copy_(torch.as_tensor(K, dtype=torch.float32))
+        for a, b, al in ups:
+            H.rank_update(torch.as_tensor(a), torch.as_tensor(b), al, limit=limit)
+        assert (len(H.pending) == 0) == (limit == 0)
+        rows, done = H.read_all(n)
+        got = np.zeros((n, n))
+        for p0 in range(0, n, 5):
+            p1 = min(n, p0 + 5)
+            got[p0:p1, p0:] = rows(p0, p1).numpy()
+        done()
+        assert not H.pending
+        assert np.allclose(np.triu(got), np.triu(ref), rtol=1e-5, atol=1e-5)
+        assert np.allclose(np.triu(H.A.numpy()), np.triu(ref), rtol=1e-5, atol=1e-5)  # written back

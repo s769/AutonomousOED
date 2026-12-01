@@ -134,6 +134,7 @@ class HostUpper:
     def __init__(self, cap, dtype, device):
         self.cap, self.device = int(cap), device
         self.A = self._alloc(self.cap, dtype)
+        self.pending = []
 
     def _alloc(self, cap, dtype):
         A = torch.zeros((cap, cap), dtype=dtype)
@@ -151,16 +152,40 @@ class HostUpper:
             A[: self.cap, : self.cap] = self.A
             self.A, self.cap = A, cap
 
-    def rows(self, n, p0, p1):
-        """Block (rows p0:p1, columns p0:n) on the device; its part left of the diagonal is not valid."""
-        return self.A[p0:p1, p0:n].to(self.device)
+    def rank_update(self, a, b, alpha, limit=2 << 30):
+        """Queue Kt[:m, :m] += alpha a b^T (m = rows of a).  Queued updates are applied when the rows
+        are next read (the factorisation reads every row panel exactly once), so a greedy step
+        streams Kt once; a long queue (state rebuilt for a restart) is flushed when it exceeds ``limit``."""
+        self.pending.append((a, b, float(alpha)))
+        if sum(x.numel() * x.element_size() + y.numel() * y.element_size() for x, y, _ in self.pending) > limit:
+            self.flush()
 
-    def rank_update(self, n, a, b, alpha, nb=2048):
-        for p0 in range(0, n, nb):
-            p1 = min(n, p0 + nb)
-            blk = self.rows(n, p0, p1)
-            blk.addmm_(a[p0:p1], b[p0:].T, alpha=alpha)
+    def _panel(self, n, p0, p1):
+        """Block (rows p0:p1, columns p0:n) on the device with the queued updates applied and written
+        back; its part left of the diagonal is not valid."""
+        blk = self.A[p0:p1, p0:n].to(self.device)
+        if self.pending:
+            for a, b, alpha in self.pending:
+                m = a.shape[0]
+                if p0 < m:
+                    q1 = min(p1, m)
+                    blk[: q1 - p0, : m - p0].addmm_(a[p0:q1], b[p0:m].T, alpha=alpha)
             self.A[p0:p1, p0:n] = blk.cpu()
+        return blk
+
+    def flush(self, nb=2048):
+        if self.pending:
+            m = max(a.shape[0] for a, _, _ in self.pending)
+            for p0 in range(0, m, nb):
+                self._panel(m, p0, min(m, p0 + nb))
+            self.pending = []
+
+    def read_all(self, n, nb=2048):
+        """Generator-free helper for the factorisation: returns rows(j0, j1) and a ``done`` callback."""
+        return (lambda j0, j1: self._panel(n, j0, j1)), self._done
+
+    def _done(self):
+        self.pending = []
 
     def set_border(self, n_k, col_s, d):
         nt = d.shape[0]
@@ -617,8 +642,10 @@ class GreedyState:
         self.S_t = torch.as_tensor(self.S, dtype=torch.long, device=self.dev)
         n = k * nt
         if self.paired:  # without velocity the factor was bordered in append()
-            rows = None if self.Kh is None else (lambda j0, j1: self.Kh.rows(n, j0, j1))
+            rows, done = (None, None) if self.Kh is None else self.Kh.read_all(n)
             self.logdet_kt = cholesky_packed_(self.P.upper(n), self.P.lower(n), rows=rows) if k else 0.0
+            if done is not None:  # every row panel was read once: the queued downdates are applied
+                done()
         if self.goal:
             self.E0 = solve_lower_(self.P.lower(n), self.Bt * s)
             if self.obj == "qoi":
@@ -853,7 +880,7 @@ class GreedyState:
                 if self.Kh is None:
                     rank_update_upper_(self.P.upper(n_k), uh, uh, alpha=-s)
                 else:
-                    self.Kh.rank_update(n_k, uh, uh, -s)
+                    self.Kh.rank_update(uh, uh, -s)
             if self.goal:
                 wqc = (rs * p.aq[:, c] - torch.einsum("mql,m->ql", self.wq, lam)) / lcc
                 Om = self._omega(wqc)
