@@ -11,6 +11,8 @@ One file per experiment, consumed by `python oed_run.py <config>` (see its docst
 | `velocity.paired` | `true`, `false` | every sensor carries a velocity channel as well as its pressure channel (selection and evaluation) |
 | `velocity.paired_method` | `schur`, `blocks` | `schur` (default): `select_velocity.py` on the pressure-only files, with pressure-sized factors (`lagrangian/VELOCITY_SCHUR.md`); `blocks`: candidates are blocks of `2 * nt` rows in `*_VP` files run through `select_sensors.py` (4x the memory; validation reference) |
 | `velocity.channels` | `0`, `N`, list | velocity channels (first N of `velocity.order_file`, or explicit positions in the 175 list) |
+| `velocity.noise_ratio` | `1.0`, `alpha > 0` | paired (`schur`) runs: velocity noise variance over pressure noise variance in solver units, noise covariance `blockdiag(I, alpha I)` (default 1 = the same level, as before). Implemented by scaling the velocity tensors at load (`lagrangian/VELOCITY_SCHUR.md`, "Velocity noise level"); passed to `select_velocity.py --vel_noise_ratio` and `eval_design.py --vel-noise-ratio`; a ratio != 1 appends `_vnr<alpha>` to the design name. For the Cascadia data with 1 % relative noise per block, `alpha = 0.0154` |
+| `paths.designs` | dir | where the design (checkpoint) files go; default `<paths.out>/designs` |
 | `velocity.condition_selection` | `true`, `false` | select pressure sensors on the Schur complement given the channels, or only add them at evaluation |
 | `paths.m` | file | standard A-optimal (`criterion: A`, `goal_oriented: false`): `M = G G^*`, default `<paths.out>/M_<tag>_2d.h5` |
 | `budget`, `r_sq`, `precision` | | selection settings (`r_sq = 1e4` for Cascadia) |

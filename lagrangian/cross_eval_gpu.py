@@ -13,6 +13,9 @@ Output: <out-dir>/xeval_<tag>_<objective>.json = {tag, objective, ks, values: {d
 With --shard designs the work is dealt out per design instead (use it when few combinations are left);
 run the script once more with --merge afterwards.
 Derived fractions are added where they have a prior reference: goal A -> qvar = 1 - s f / tr(Gamma_q).
+--vel-noise-ratio alpha evaluates the _VP setups with velocity noise variance alpha times the pressure noise
+variance (noise blockdiag(I, alpha I); see select_velocity.Problem.set_velocity_tensors); use a separate
+--out-dir per alpha.  --design NAME=PATH adds designs beyond <designs-dir>/<objective>_<tag>.txt.
 """
 import argparse, glob, json, os, re, sys, time
 import numpy as np
@@ -40,6 +43,10 @@ ap.add_argument("--shard", choices=("combos", "designs"), default="combos",
                      "pairs are dealt round-robin and each task writes xeval_<tag>_<objective>.part<rank>.json")
 ap.add_argument("--only", nargs="*", help="evaluate only these designs")
 ap.add_argument("--merge", action="store_true", help="fold the .part files into the main files and exit")
+ap.add_argument("--vel-noise-ratio", type=float, default=1.0,
+                help="velocity / pressure noise variance ratio alpha for the _VP setups (default 1)")
+ap.add_argument("--design", action="append", default=[], metavar="NAME=PATH",
+                help="extra design file (first column = sensor ids, in selection order)")
 args = ap.parse_args()
 rank = int(os.environ.get("SLURM_PROCID", 0))
 ntasks = int(os.environ.get("SLURM_NTASKS", 1))
@@ -57,9 +64,15 @@ def parts(tag, obj):
 def load(tag, obj):
     """Main file plus any part files of a --shard designs run."""
     res = {"tag": tag, "objective": obj, "ks": args.ks, "r_sq": args.r_sq, "values": {}}
+    if tag.endswith("_VP"):
+        res["vel_noise_ratio"] = args.vel_noise_ratio
     main = f"{args.out_dir}/xeval_{tag}_{obj}.json"
     for f in ([main] if os.path.exists(main) else []) + parts(tag, obj):
-        for name, d in json.load(open(f))["values"].items():
+        prev = json.load(open(f))
+        if tag.endswith("_VP") and float(prev.get("vel_noise_ratio", 1.0)) != args.vel_noise_ratio:
+            sys.exit(f"{f} was computed with vel_noise_ratio {prev.get('vel_noise_ratio', 1.0)}, not "
+                     f"{args.vel_noise_ratio}: use another --out-dir")
+        for name, d in prev["values"].items():
             res["values"].setdefault(name, {}).update(d)
     res["ks"] = sorted({int(k) for d in res["values"].values() for k in d} | set(args.ks))
     return res
@@ -86,6 +99,9 @@ for f in sorted(glob.glob(f"{args.designs_dir}/uniform*.txt")):
     if name not in designs and name != "PROVENANCE":
         designs[name] = np.loadtxt(f, usecols=0, ndmin=1).astype(int).tolist()
         baselines.add(name)
+for item in args.design:
+    name, _, path = item.partition("=")
+    designs[name] = np.loadtxt(path, usecols=0, ndmin=1).astype(int).tolist()
 if args.only:
     designs = {n: S for n, S in designs.items() if n in args.only}
 with h5py.File(FILES + "/Kq_prior_4.h5", "r") as h:
@@ -102,6 +118,10 @@ def files(tag):
     k = FILES + "/K_prior_4_2d_rebuilt.h5" if native else f"{OUT}/K_{base}_2d.h5"
     b = FILES + "/GFqs_prior_4_2d.h5" if native else f"{OUT}/B_{base}.h5"
     return k, b, f"{OUT}/M_{base}_2d.h5", (not eul), paired
+
+
+def paired_tag(tag):
+    return tag.endswith("_VP")
 
 
 def finish(res):
@@ -125,6 +145,8 @@ for ci, (tag, obj) in enumerate(combos):
         continue
     out = f"{args.out_dir}/xeval_{tag}_{obj}" + (f".part{rank}.json" if by_design else ".json")
     res = {"tag": tag, "objective": obj, "ks": args.ks, "r_sq": s, "values": {}}
+    if paired_tag(tag):
+        res["vel_noise_ratio"] = args.vel_noise_ratio
     known = {}
     if not args.redo:
         prev = load(tag, obj)
@@ -137,7 +159,8 @@ for ci, (tag, obj) in enumerate(combos):
     vel = None
     if paired:
         vel = dict(a=sv._load_npz(OUT + "/../a_tensor_600_sensors.npz", "a_tensor"),
-                   gamma=sv._load_npz(OUT + "/gamma_red_600_sensors.npz", "gamma"), lagrangian=lag, rho_g=sv.RHO_G)
+                   gamma=sv._load_npz(OUT + "/gamma_red_600_sensors.npz", "gamma"), lagrangian=lag, rho_g=sv.RHO_G,
+                   noise_ratio=args.vel_noise_ratio)
         if goal:
             vel["aq"] = sv._load_npz(OUT + "/aq_tensor_600_sensors.npz", "aq_tensor")
         if stda:

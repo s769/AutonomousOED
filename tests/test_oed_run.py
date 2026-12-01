@@ -221,3 +221,20 @@ def test_sbatch_scripts(tmp_path):
              velocity={"paired": True})
     s = R.sbatch_script(p, "select")
     assert "select_wrapper.sh select_velocity.py" in s and "--velocity paired" in s and "--restart_from" in s
+
+
+def test_velocity_noise_ratio(tmp_path):
+    base = dict(criterion="A", goal_oriented=True, pressure="lagrangian")
+    p1 = plan(tmp_path, velocity={"paired": True}, **base)
+    assert p1["velocity_noise_ratio"] == 1.0 and "--vel_noise_ratio" not in p1["commands"]["select"]
+    assert p1["design"].endswith("/designs/aqoi_lag_nt420_VP.txt")
+    p = plan(tmp_path, velocity={"paired": True, "noise_ratio": 0.0154}, paths={"designs": "/x/d"}, **base)
+    sel, ev = p["commands"]["select"], p["commands"]["evaluate"]
+    assert sel[sel.index("--vel_noise_ratio") + 1] == "0.0154"
+    assert ev[ev.index("--vel-noise-ratio") + 1] == "0.0154"
+    assert p["design"] == "/x/d/aqoi_lag_nt420_VP_vnr0.0154.txt" and p["velocity_noise_ratio"] == 0.0154
+    assert p["K"] == p1["K"] and p["B"] == p1["B"]  # same pressure-only inputs
+    for bad in ({"paired": True, "noise_ratio": 0}, {"paired": True, "noise_ratio": "x"},
+                {"paired": False, "noise_ratio": 2.0}, {"paired": True, "paired_method": "blocks", "noise_ratio": 2.0}):
+        with pytest.raises(R.ConfigError):
+            plan(tmp_path, velocity=bad, **base)

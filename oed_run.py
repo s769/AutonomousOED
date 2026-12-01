@@ -26,6 +26,10 @@ A single YAML/JSON config says what experiment to run:
       condition_selection: true | false          (true: greedy pressure selection on the Schur
                                                   complement given the channels; false: channels
                                                   are only added when the design is evaluated)
+      noise_ratio:         1.0 | alpha           (paired schur runs: velocity noise variance over
+                                                  pressure noise variance in solver units, noise
+                                                  covariance blockdiag(I, alpha I); != 1 appends
+                                                  _vnr<alpha> to the design name)
     budget, r_sq, precision, slurm, paths        (see DEFAULTS)
 
 Standard A-optimality (criterion A, goal_oriented false) is exact: tr(K^-1 M) with M = G G^* read
@@ -73,7 +77,7 @@ DEFAULTS = {
     "pressure": "eulerian",
     "obs_window_steps": None,
     "velocity": {"paired": False, "paired_method": "schur", "kt_host": "auto", "channels": 0, "order_file": None,
-                 "condition_selection": True},
+                 "condition_selection": True, "noise_ratio": 1.0},
     "budget": 175,
     "r_sq": 1.0e4,
     "precision": "single",
@@ -91,6 +95,7 @@ DEFAULTS = {
         "b_eulerian_2d": FILES + "/GFqs_prior_4_2d.h5",
         "a_inv": FILES + "/Kq_inv_prior4_1e4_2d.h5",  # (1e4 Gamma_q)^{-1}: valid for r_sq = 1e4 only
         "m": None,  # standard A-optimal M = G G^* file; default <out>/M_<tag>_2d.h5
+        "designs": None,  # design (checkpoint) directory; default <out>/designs
         "gamma_q": FILES + "/Kq_prior_4.h5",  # Gamma_q (flat), used by select_velocity.py for goal-oriented D
         "conda_prefix": "/global/common/software/m4767/srvenkat/conda/envs/h5torch-mpi-cu13",
     },
@@ -188,6 +193,14 @@ def resolve(user_cfg, exists=os.path.exists):
     block = nt * (2 if blocks else 1)  # rows per candidate in the files and in the retained factor
     # select_velocity.py: paired velocity on the pressure-only files, and exact standard A
     use_sv = (paired and not blocks) or objective == "aoptimal"
+    try:
+        noise_ratio = float(vc["noise_ratio"])
+    except (TypeError, ValueError):
+        raise ConfigError("velocity.noise_ratio must be a positive number") from None
+    if not noise_ratio > 0.0:
+        raise ConfigError("velocity.noise_ratio must be a positive number")
+    if noise_ratio != 1.0 and not (paired and not blocks):
+        raise ConfigError("velocity.noise_ratio != 1 is implemented for velocity.paired with paired_method: schur only")
     if objective == "aoptimal" and blocks:
         raise ConfigError("standard A-optimal with paired velocity needs velocity.paired_method: schur "
                           "(there is no paired M file)")
@@ -196,7 +209,7 @@ def resolve(user_cfg, exists=os.path.exists):
     # tag names the design; in_tag the input files (the same, except that the schur method reads the
     # pressure-only files for a paired design)
     in_tag = f"{'eul' if eul else 'lag'}_nt{nt}" + (f"_{vtag}" if conditioned else "") + ("_VP" if blocks else "")
-    tag = in_tag + ("_VP" if paired and not blocks else "")
+    tag = in_tag + ("_VP" if paired and not blocks else "") + (f"_vnr{noise_ratio:g}" if noise_ratio != 1.0 else "")
     native = eul and nt == NT_FULL and not conditioned and not blocks
     if native:
         K, B, Ainv = P["k_eulerian_2d"], P["b_eulerian_2d"], P["a_inv"]
@@ -242,13 +255,14 @@ def resolve(user_cfg, exists=os.path.exists):
 
     # --- selection -----------------------------------------------------------------------
     name = cfg["name"] or f"{objective}_{tag}" + (f"_eval{vtag}" if vel and not conditioned else "")
-    design = f"{out}/designs/{objective}_{tag}.txt"
+    design = f"{P['designs'] or out + '/designs'}/{objective}_{tag}.txt"
     select = ["select_velocity.py" if use_sv else "select_sensors.py", K, str(int(cfg["budget"])),
               "--r_sq", repr(float(cfg["r_sq"])), "--precision", precision, "--objective", objective,
               "--checkpoint_file", design, "--verbose"]
     if use_sv:
         select += ["--velocity", "paired" if paired else "none"]
         select += ["--lagrangian"] if (paired and not eul) else []
+        select += ["--vel_noise_ratio", repr(noise_ratio)] if noise_ratio != 1.0 else []
         if objective == "qoi":
             select += ["--h5_store_B", B, "--gamma_q", P["gamma_q"]]
         elif objective == "aqoi":
@@ -299,6 +313,7 @@ def resolve(user_cfg, exists=os.path.exists):
     ev += ["--nt-obs", str(nt)] if nt != NT_FULL else []
     ev += (["--vel-set"] + [str(v) for v in vel]) if vel else []
     ev += ["--paired"] if paired else []
+    ev += ["--vel-noise-ratio", repr(noise_ratio)] if noise_ratio != 1.0 else []
     ev += ["--no-w"]  # the control-point standard-A metrics are not converged; not reported
     ev += ["--design", "uniform175=uniform175"] if cfg["evaluate"]["uniform_baseline"] else []
 
@@ -306,6 +321,7 @@ def resolve(user_cfg, exists=os.path.exists):
         "name": name, "tag": tag, "objective": objective, "criterion": crit, "goal_oriented": goal,
         "pressure": cfg["pressure"], "nt_obs": nt, "forward_prediction": nt < NT_FULL,
         "velocity_paired": paired, "paired_method": vc["paired_method"] if paired else None,
+        "velocity_noise_ratio": noise_ratio if paired else None,
         "velocity_channels": vel, "selection_conditioned_on_velocity": conditioned,
         "native_eulerian_inputs": native, "input_tag": in_tag, "K": K, "B": B, "A_inv": Ainv,
         "M": M if objective == "aoptimal" else None, "selector": select[0],

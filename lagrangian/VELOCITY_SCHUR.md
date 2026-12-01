@@ -31,6 +31,37 @@ change. This is the gamma R^* idea of the augmented MAP in AutonomousInversion a
   It satisfies `P[t, t'] = P[t-1, t'-1] + x[t] y[t']`, i.e. it is the cumulative sum of the outer
   product `x y^T` along diagonals: `O(nt^2)` per block, no `nt^3` product.
 
+## Velocity noise level (`--vel_noise_ratio`)
+
+`K = I + s C` puts the same noise variance on pressure and velocity rows (both in solver units:
+pressure in units of `p0 = 1 GPa`, velocity in km/s; `prior_scale = r^2 = alpha_prior^2 / gamma^2`
+absorbs the common noise variance `gamma^2`). For a velocity noise variance `alpha` times the
+pressure noise variance,
+
+    K = blockdiag(I_p, alpha I_v) + s C = W^-1 (I + s W C W) W^-1,     W = blockdiag(I_p, alpha^-1/2 I_v),
+
+so the problem is the standard one after whitening the velocity rows: velocity data `* alpha^-1/2`,
+pressure-velocity and QoI-velocity covariances (`a`, `aq`, and `a2` for standard A) `* alpha^-1/2`,
+velocity-velocity covariances (`Gamma_red`, `Gamma2`) `* 1/alpha`. `Problem.set_velocity_tensors(...,
+noise_ratio=alpha)` does exactly this once at load (after the Lagrangian correction, which is a
+pressure-side change), so nothing else in the selection changes and nothing is stored twice. The
+objectives are those of the whitened problem: D is the expected information gain (log det of the
+whitened Hessian, i.e. `log det K - n_v nt log alpha`), the goal A and standard A values are the
+expected reductions of the QoI / parameter variance and keep their meaning across `alpha`
+(tests: `test_velocity_noise_ratio_*`, dense brute force with `blockdiag(I, alpha I)`; `alpha -> inf`
+reproduces the pressure-only values). Entry points: `select_velocity.py --vel_noise_ratio`,
+`oed_run.py` key `velocity.noise_ratio`, `lagrangian/cross_eval_gpu.py --vel-noise-ratio`,
+`lagrangian/eval_design.py --vel-noise-ratio`; the inversions use
+`AutonomousInversion/src/util/make_sparse_aug_inputs.py --vel-noise-ratio` (same whitening of `K_aug`,
+`Gamma R^*` and the velocity data).
+
+For the Cascadia data the noise actually added (1 % relative l2 error per block, `add_noise.py`) is
+`sigma_p = 2.78e-6` (pressure, 600 x 420 entries) and `sigma_v = 3.45e-7` (velocity), i.e.
+`alpha = sigma_v^2 / sigma_p^2 = 0.0154`; runs with `alpha = 1` (the default, and every design and
+inversion made before 2026-12-01) give the velocity data 1/65 of the weight that noise level implies.
+Matching the prior-predictive signal-to-noise ratio of the two blocks instead (mean diagonal of
+`Gamma_red` over that of the pressure `C`) gives `alpha = 7.59e-3 / 3.43 = 2.2e-3`.
+
 ## Conditioned operators for a velocity set T
 
 With `Lam` the Cholesky factor of `A_T` (sensors in selection order, so appending a sensor appends a

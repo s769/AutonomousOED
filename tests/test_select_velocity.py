@@ -70,21 +70,25 @@ class Synth:
                 out[t, tau] = kern[t - tau]
         return out.reshape(nrows, NTQ * NX)
 
-    def problem(self, dtype=np.float64):
+    def problem(self, dtype=np.float64, noise_ratio=1.0):
         return sv.DenseProblem(self.C.astype(dtype), self.nt, self.s, B=self.B, Gq=self.Gq, M=self.M.astype(dtype),
                                a=self.a, gamma=self.gamma, aq=self.aq, a2=self.a2, gamma2=self.gamma2,
-                               lagrangian=self.rg != 0.0, rho_g=self.rg)
+                               lagrangian=self.rg != 0.0, rho_g=self.rg, noise_ratio=noise_ratio)
 
-    def brute(self, S, objective, velocity):
-        """Objective of the design S from the dense stacked observation operator."""
+    def brute(self, S, objective, velocity, alpha=1.0):
+        """Objective of the design S from the dense stacked observation operator.  The noise covariance
+        is blockdiag(I, alpha I) (pressure rows, velocity rows), not whitened: D is log det of the
+        whitened Hessian, i.e. log det K - (velocity rows) log alpha."""
         if not len(S):
             return 0.0
         nt, s = self.nt, self.s
         rows = np.concatenate([np.arange(i * nt, (i + 1) * nt) for i in S])
         Fall = self.Fp[rows] if velocity == "none" else np.concatenate([self.Fp[rows], self.Fv[rows]])
-        K = np.eye(Fall.shape[0]) + s * Fall @ self.G1 @ Fall.T
+        nv = 0 if velocity == "none" else len(rows)
+        noise = np.concatenate([np.ones(len(rows)), np.full(nv, float(alpha))])
+        K = np.diag(noise) + s * Fall @ self.G1 @ Fall.T
         if objective == "doptimal":
-            return np.linalg.slogdet(K)[1]
+            return np.linalg.slogdet(K)[1] - nv * np.log(alpha)
         if objective == "aoptimal":
             return np.trace(np.linalg.solve(K, Fall @ self.G2 @ Fall.T))
         Ball = Fall @ self.G1 @ self.Fq.T
@@ -93,10 +97,10 @@ class Synth:
             return np.trace(red)
         return np.linalg.slogdet(self.Gq)[1] - np.linalg.slogdet(self.Gq - s * red)[1]
 
-    def brute_greedy(self, objective, velocity, budget, start=()):
+    def brute_greedy(self, objective, velocity, budget, start=(), alpha=1.0):
         S, vals = list(start), []
         while len(S) < budget:
-            sc = [(self.brute(S + [c], objective, velocity), -c) for c in range(N) if c not in S]
+            sc = [(self.brute(S + [c], objective, velocity, alpha), -c) for c in range(N) if c not in S]
             v, mc = max(sc)
             S.append(-mc)
             vals.append(v)
@@ -427,3 +431,52 @@ def test_host_upper_queued_updates():
         assert not H.pending
         assert np.allclose(np.triu(got), np.triu(ref), rtol=1e-5, atol=1e-5)
         assert np.allclose(np.triu(H.A.numpy()), np.triu(ref), rtol=1e-5, atol=1e-5)  # written back
+
+
+# ---------------------------------------------------------------------------------------------
+# Velocity noise different from pressure noise: K = blockdiag(I, alpha I) + s C
+# ---------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("alpha", (0.03, 9.0))
+@pytest.mark.parametrize("variant", ("eul_trunc", "lag_trunc"))
+@pytest.mark.parametrize("objective", OBJECTIVES)
+def test_velocity_noise_ratio_matches_brute_force(synth, alpha, variant, objective):
+    """Scaling the velocity tensors at load (a, aq, a2 by alpha^-1/2, Gamma_red, Gamma2 by 1/alpha) gives
+    the objectives, candidate scores and greedy sequence of the dense problem with noise blockdiag(I, alpha I)."""
+    sy = synth[variant]
+    for S in ([9, 2, 7], [0, 11, 5, 3, 8]):
+        st = sv.GreedyState(sy.problem(noise_ratio=alpha), objective, "paired", torch.float64)
+        for j, c in enumerate(S):
+            assert rel(st.score(c), sy.brute(S[: j + 1], objective, "paired", alpha)) < 1e-9
+            st.append(c)
+            assert rel(st.value, sy.brute(S[: j + 1], objective, "paired", alpha)) < 1e-9
+    S, vals = sv.greedy(sv.GreedyState(sy.problem(noise_ratio=alpha), objective, "paired", torch.float64), 5)
+    S_ref, vals_ref = sy.brute_greedy(objective, "paired", 5, alpha=alpha)
+    assert S == S_ref and max(rel(v, r) for v, r in zip(vals, vals_ref)) < 1e-9
+
+
+@pytest.mark.parametrize("objective", OBJECTIVES)
+def test_velocity_noise_ratio_limits(synth, objective):
+    """alpha = 1 is the default exactly; alpha -> infinity removes the velocity information (pressure only)."""
+    sy = synth["lag_trunc"]
+    S = [0, 11, 5, 3]
+    one = sv.GreedyState(sy.problem(noise_ratio=1.0), objective, "paired", torch.float64)
+    dflt = sv.GreedyState(sy.problem(), objective, "paired", torch.float64)
+    big = sv.GreedyState(sy.problem(noise_ratio=1e12), objective, "paired", torch.float64)
+    none = sv.GreedyState(sy.problem(), objective, "none", torch.float64)
+    for c in S:
+        for st in (one, dflt, big, none):
+            st.append(c)
+    assert one.value == dflt.value
+    assert rel(big.value, none.value) < 1e-8
+    with pytest.raises(ValueError):
+        sy.problem(noise_ratio=0.0)
+
+
+def test_cli_velocity_noise_ratio(synth, tmp_path):
+    sy = synth["lag_trunc"]
+    write_files(sy, tmp_path)
+    for objective in ("aqoi", "aoptimal"):
+        S_ref, vals_ref = sy.brute_greedy(objective, "paired", 4, alpha=0.2)
+        S, vals = cli(tmp_path, objective, "paired", 4, tmp_path / f"{objective}.txt", sy,
+                      extra=["--vel_noise_ratio", "0.2"])
+        assert S == S_ref and max(rel(v, r) for v, r in zip(vals, vals_ref)) < 1e-9

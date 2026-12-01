@@ -35,6 +35,9 @@ ap.add_argument("--design", action="append", required=True,
                 help="name=path[:k]  (first column = sensor ids, first k rows) or name=uniform175")
 ap.add_argument("--vel-set", type=int, nargs="*", default=[])
 ap.add_argument("--paired", action="store_true", help="velocity channel at every sensor of each design")
+ap.add_argument("--vel-noise-ratio", type=float, default=1.0,
+                help="velocity noise variance / pressure noise variance (solver units): noise blockdiag(I, alpha I); "
+                     "implemented by whitening the velocity rows (K, B and data rows scaled by alpha^-1/2)")
 ap.add_argument("--n-control", type=int, default=128)
 ap.add_argument("--tau-stride", type=int, default=4)
 ap.add_argument("--no-w", action="store_true", help="skip the standard-A (control-point) metrics")
@@ -139,11 +142,19 @@ def evaluate(name, S):
         B[k * nt:] = lc.qv_block_matrix(aq, vids, nt_obs=nt)
         rows_v = (vids[:, None] * NT + np.arange(nt)[None, :]).reshape(-1)
         d = {key: np.concatenate([d[key], dv_all[key][rows_v]]) for key in d}
+        if args.vel_noise_ratio != 1.0:  # whiten the velocity rows: noise blockdiag(I, alpha I) -> I
+            w = args.vel_noise_ratio ** -0.5
+            K[k * nt:, :] *= w
+            K[:, k * nt:] *= w
+            B[k * nt:] *= w
+            for key in d:
+                d[key][k * nt:] *= w
     K *= s
     K.reshape(-1, order="A")[:: n + 1] += 1.0
     L, info = lapack.dpotrf(K, lower=1, overwrite_a=1)
     assert info == 0, info
     out = {"name": name, "k": int(k), "vel_set": Vset.tolist(), "paired": bool(args.paired), "nt_obs": nt, "scale": s,
+           "vel_noise_ratio": args.vel_noise_ratio if kv else None,
            "pressure": "eulerian" if args.eulerian else "lagrangian",
            "logdet_K": float(2 * np.log(L.diagonal()).sum())}
     E = sla.solve_triangular(L, B, lower=True, overwrite_b=True, check_finite=False)  # L^{-1} B

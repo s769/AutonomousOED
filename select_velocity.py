@@ -344,6 +344,7 @@ class Problem:
     s = 1.0
     nqt = 0
     a = gamma = aq = a2 = gamma2 = Gq = None
+    noise_ratio = 1.0
 
     def __init__(self):
         self.sel = []
@@ -352,9 +353,21 @@ class Problem:
         self.sel.append(int(c))
 
     def set_velocity_tensors(self, a=None, gamma=None, aq=None, a2=None, gamma2=None, lagrangian=False,
-                             rho_g=RHO_G):
+                             rho_g=RHO_G, noise_ratio=1.0):
         """Truncate the lag tensors to the observation window, apply the Lagrangian correction
-        (a - rho g Gamma_red, a2 - rho g Gamma2: the same for every lag) and move them to the device."""
+        (a - rho g Gamma_red, a2 - rho g Gamma2: the same for every lag) and move them to the device.
+
+        ``noise_ratio`` = alpha = sigma_v^2 / sigma_p^2: the velocity noise covariance is alpha I while the
+        pressure noise is I (K = blockdiag(I, alpha I) + s C).  This is the standard form after whitening
+        the velocity rows by alpha^-1/2, so every velocity covariance is scaled once here: the cross
+        tensors a, aq, a2 by alpha^-1/2 (after the Lagrangian correction, which is a pressure-side
+        change) and Gamma_red, Gamma2 by 1/alpha.  The objectives are then those of the whitened
+        problem (D = expected information gain; the A values are unchanged in meaning)."""
+        alpha = float(noise_ratio)
+        if not alpha > 0.0:
+            raise ValueError(f"noise_ratio must be positive, got {noise_ratio}")
+        self.noise_ratio = alpha
+        w, w2 = alpha ** -0.5, 1.0 / alpha
         f64 = dict(dtype=torch.float64, device=self.device)
         if gamma is not None:
             self.gamma = torch.as_tensor(np.asarray(gamma), **f64)
@@ -370,6 +383,10 @@ class Problem:
                 self.a2 -= rho_g * self.gamma2[:, :, None]
         if aq is not None:
             self.aq = torch.as_tensor(np.asarray(aq), **f64)
+        if alpha != 1.0:  # out of place: on the CPU torch.as_tensor shares memory with the caller's arrays
+            for key, f in (("a", w), ("aq", w), ("a2", w), ("gamma", w2), ("gamma2", w2)):
+                if getattr(self, key) is not None:
+                    setattr(self, key, getattr(self, key) * f)
 
 
 class DenseProblem(Problem):
@@ -1022,6 +1039,9 @@ def build_parser():
     ap.add_argument("--a2_tensor", default=OUT + "/a2_tensor_600_sensors.npz")
     ap.add_argument("--gamma2_red", default=OUT + "/gamma2_red_600_sensors.npz")
     ap.add_argument("--rho_g", type=float, default=RHO_G, help=argparse.SUPPRESS)
+    ap.add_argument("--vel_noise_ratio", type=float, default=1.0,
+                    help="paired velocity: alpha = sigma_v^2 / sigma_p^2 in solver units, i.e. the noise covariance is "
+                         "blockdiag(I, alpha I) (default 1: the same noise level as pressure)")
     ap.add_argument("--checkpoint_file", default="checkpoint.txt")
     ap.add_argument("--restart_from", default=None)
     ap.add_argument("--exclude_file", default=None, help="sensor ids (first column) never selected")
@@ -1155,7 +1175,7 @@ def main(argv=None):
             del g
         if paired:
             vel = dict(a=_load_npz(args.a_tensor, "a_tensor"), gamma=_load_npz(args.gamma_red, "gamma"),
-                       lagrangian=args.lagrangian, rho_g=args.rho_g)
+                       lagrangian=args.lagrangian, rho_g=args.rho_g, noise_ratio=args.vel_noise_ratio)
             if goal:
                 vel["aq"] = _load_npz(args.aq_tensor, "aq_tensor")
             if stda:
@@ -1185,7 +1205,8 @@ def main(argv=None):
     if rank == 0:
         print(f"--- {LABEL[obj]} selection, velocity={args.velocity}"
               f"{' (Lagrangian pressure)' if args.lagrangian else ''}: {n} candidates, nt={nt}, budget={budget}, "
-              f"r_sq={s:g}, {args.precision} precision, {size} rank(s) ---", flush=True)
+              f"r_sq={s:g}, {args.precision} precision, {size} rank(s)"
+              f"{f', velocity noise ratio {args.vel_noise_ratio:g}' if paired else ''} ---", flush=True)
 
     # ---- restart: rebuild the retained state from the sensor list ------------------------------
     cheap_value = not stda  # tr(K^-1 M) of the restart set costs 2 n^3: only on request
@@ -1291,7 +1312,8 @@ def main(argv=None):
         print(f"Saved {len(S)} sensors to {args.checkpoint_file}")
         timing = {"selection_seconds": round(sel_s, 2), "n_start": int(n_start), "n_end": len(S),
                   "n_new": len(S) - n_start, "objective": obj, "velocity": args.velocity, "nt": nt,
-                  "ranks": size, "precision": args.precision, "stda_arith": args.stda_arith if stda else None, "steps": steps}
+                  "ranks": size, "precision": args.precision,
+                  "vel_noise_ratio": args.vel_noise_ratio if paired else None, "stda_arith": args.stda_arith if stda else None, "steps": steps}
         with open(args.checkpoint_file + ".timing.json", "w") as f:
             json.dump(timing, f, indent=1)
         print(f"SELECTION_SECONDS={sel_s:.2f} N_NEW={len(S) - n_start}", flush=True)
