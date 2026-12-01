@@ -381,3 +381,20 @@ def test_standard_a_single_precision_storage(synth, velocity, arith):
     S_ref, vals_ref = sy.brute_greedy("aoptimal", velocity, 4)
     assert S == S_ref and max(rel(v, r) for v, r in zip(vals, vals_ref)) < 2e-4
     assert rel(st.value, vals_ref[-1]) < 2e-4  # tr(K^-1 M) recomputed from the packed state
+
+
+@pytest.mark.parametrize("objective", OBJECTIVES)
+def test_kt_in_host_memory(synth, objective):
+    """Paired velocity with Kt streamed from host memory: same greedy, also after a rebuild and with growth."""
+    sy = synth["lag_trunc"]
+    ref = sv.greedy(sv.GreedyState(sy.problem(), objective, "paired", torch.float64, capacity=6), 6)
+    st = sv.GreedyState(sy.problem(), objective, "paired", torch.float64, capacity=2, kt_host=True)
+    assert st.P2 is None and st.Kh is not None
+    for c in ref[0][:3]:
+        st.append(c, refresh=False)
+    st.refresh()
+    assert rel(st.value, ref[1][2]) < 1e-10
+    S, vals = sv.greedy(st, 6)
+    assert S == ref[0] and max(rel(v, r) for v, r in zip(vals, ref[1][3:])) < 1e-10
+    st32 = sv.GreedyState(sy.problem(np.float32), objective, "paired", torch.float32, kt_host=True)
+    assert sv.greedy(st32, 4)[0] == ref[0][:4]

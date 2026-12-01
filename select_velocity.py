@@ -126,6 +126,52 @@ class PackedStore:
         return self.A.numel() * self.A.element_size()
 
 
+class HostUpper:
+    """Upper triangle (with diagonal) of the symmetric Kt in (pinned) host memory.  Kt is touched once
+    per greedy step -- the rank-nt downdate and the refactorisation both walk it in row panels
+    (block (p, >= p)), which are streamed through the GPU -- so it does not need to live there."""
+
+    def __init__(self, cap, dtype, device):
+        self.cap, self.device = int(cap), device
+        self.A = self._alloc(self.cap, dtype)
+
+    def _alloc(self, cap, dtype):
+        A = torch.zeros((cap, cap), dtype=dtype)
+        if self.device.type == "cuda":
+            try:
+                A = A.pin_memory()
+            except RuntimeError:
+                pass
+        return A
+
+    def ensure(self, n):
+        if n > self.cap:
+            cap = max(n, 2 * self.cap)
+            A = self._alloc(cap, self.A.dtype)
+            A[: self.cap, : self.cap] = self.A
+            self.A, self.cap = A, cap
+
+    def rows(self, n, p0, p1):
+        """Block (rows p0:p1, columns p0:n) on the device; its part left of the diagonal is not valid."""
+        return self.A[p0:p1, p0:n].to(self.device)
+
+    def rank_update(self, n, a, b, alpha, nb=2048):
+        for p0 in range(0, n, nb):
+            p1 = min(n, p0 + nb)
+            blk = self.rows(n, p0, p1)
+            blk.addmm_(a[p0:p1], b[p0:].T, alpha=alpha)
+            self.A[p0:p1, p0:n] = blk.cpu()
+
+    def set_border(self, n_k, col_s, d):
+        nt = d.shape[0]
+        if n_k:
+            self.A[:n_k, n_k : n_k + nt] = col_s.to(self.A.dtype).cpu()
+        self.A[n_k : n_k + nt, n_k : n_k + nt] = d.to(self.A.dtype).cpu()
+
+    def nbytes(self):
+        return self.A.numel() * self.A.element_size()
+
+
 def _tri_mask(n, device, upper):
     m = torch.ones((n, n), dtype=torch.bool, device=device)
     return m.triu() if upper else m.tril()
@@ -173,7 +219,7 @@ def solve_lower_t_(L, B, nb=2048):
     return B
 
 
-def cholesky_packed_(U, L, nb=2048, cb=4096):
+def cholesky_packed_(U, L, nb=2048, cb=4096, rows=None):
     """Left-looking block Cholesky in double-precision arithmetic: reads the upper triangle of the
     symmetric K from the view U and writes the factor into the lower triangle of the view L (the
     two slots of one PackedStore, or any two arrays).  Returns log det K.
@@ -182,17 +228,20 @@ def cholesky_packed_(U, L, nb=2048, cb=4096):
     backward error of a single-precision factorisation (measured 3e-7 |K| for cuSOLVER spotrf) is
     not small against the noise floor.  Accumulating the block columns in double precision from the
     stored single-precision columns (their products are exact in double) leaves only the rounding
-    of the stored entries: 3e-8 |K|, as good as a double-precision factorisation of the stored K."""
-    n = U.shape[0]
+    of the stored entries: 3e-8 |K|, as good as a double-precision factorisation of the stored K.
+    ``rows(j0, j1)`` may supply the block (rows j0:j1, columns j0:n) of K instead of U (HostUpper)."""
+    n = L.shape[0]
     f64 = torch.float64
     logdet = 0.0
     for j0 in range(0, n, nb):
         j1 = min(n, j0 + nb)
         b = j1 - j0
-        col = torch.empty((n - j0, b), dtype=f64, device=U.device)
-        col[:b] = _sym_from_upper(U[j0:j1, j0:j1].to(f64))
+        blk = U[j0:j1, j0:] if rows is None else rows(j0, j1)
+        col = torch.empty((n - j0, b), dtype=f64, device=L.device)
+        col[:b] = _sym_from_upper(blk[:, :b].to(f64))
         if j1 < n:
-            col[b:] = U[j0:j1, j1:].T
+            col[b:] = blk[:, b:].T
+        del blk
         for c0 in range(0, j0, cb):
             c1 = min(j0, c0 + cb)
             col.addmm_(L[j0:, c0:c1].to(f64), L[j0:j1, c0:c1].to(f64).T, alpha=-1.0)
@@ -495,7 +544,7 @@ class GreedyState:
     """
 
     def __init__(self, prob, objective, velocity="paired", dtype=torch.float32, capacity=None,
-                 stda_arith="double"):
+                 stda_arith="double", kt_host=False):
         if objective not in OBJECTIVES:
             raise ValueError(f"objective must be one of {OBJECTIVES}")
         if velocity not in ("none", "paired"):
@@ -512,9 +561,13 @@ class GreedyState:
         #   P  lower: Lt (Cholesky factor of Kt);  upper: Kt (paired) -- or Mt when there is no velocity,
         #             where Lt is bordered in place and Kt itself is never needed again
         #   P2 upper: Mt (standard A with paired velocity)
+        #   Kh      : with kt_host, Kt of a paired run lives in host memory instead (HostUpper); P's upper
+        #             triangle is then free for Mt and P2 is not needed
         self.cap = int(capacity) if capacity else 4
         self.P = PackedStore(self.cap * self.nt, dtype, self.dev)
-        self.P2 = PackedStore(self.cap * self.nt, dtype, self.dev) if (self.stda and self.paired) else None
+        self.Kh = HostUpper(self.cap * self.nt, dtype, self.dev) if (kt_host and self.paired) else None
+        self.P2 = PackedStore(self.cap * self.nt, dtype, self.dev) \
+            if (self.stda and self.paired and self.Kh is None) else None
         self.logdet_kt = 0.0
         # standard A: arithmetic of the two triangular solves and of Mt X for a candidate
         # ("double" = fp64 accumulation of the fp32-stored operands; "mixed" = fp64 solves, fp32 Mt X)
@@ -564,7 +617,8 @@ class GreedyState:
         self.S_t = torch.as_tensor(self.S, dtype=torch.long, device=self.dev)
         n = k * nt
         if self.paired:  # without velocity the factor was bordered in append()
-            self.logdet_kt = cholesky_packed_(self.P.upper(n), self.P.lower(n)) if k else 0.0
+            rows = None if self.Kh is None else (lambda j0, j1: self.Kh.rows(n, j0, j1))
+            self.logdet_kt = cholesky_packed_(self.P.upper(n), self.P.lower(n), rows=rows) if k else 0.0
         if self.goal:
             self.E0 = solve_lower_(self.P.lower(n), self.Bt * s)
             if self.obj == "qoi":
@@ -620,7 +674,7 @@ class GreedyState:
         self._base = float(v)
 
     def _mt_upper(self, n):
-        return (self.P2 if self.paired else self.P).upper(n)
+        return (self.P if self.P2 is None else self.P2).upper(n)
 
     def _trace_kinv_m(self, cb=1024):
         """tr(Kt^-1 Mt) from the retained factor and the upper triangle of Mt (fp64 arithmetic)."""
@@ -769,8 +823,9 @@ class GreedyState:
         n_new = n_k + nt
         self._drop_factors()
         self.P.ensure(n_new)
-        if self.P2 is not None:
-            self.P2.ensure(n_new)
+        for store in (self.P2, self.Kh):
+            if store is not None:
+                store.ensure(n_new)
         S_t = torch.as_tensor(self.S, dtype=torch.long, device=self.dev)
         rows = torch.as_tensor(self.S + [c], dtype=torch.long, device=self.dev)
         # raw blocks of the new column (rows S, then c itself) before the sensor is registered
@@ -795,7 +850,10 @@ class GreedyState:
             # P(u_c[i], .), i.e. uh = [T(u_c[i])]_{i in S}
             uh = toeplitz(uc[S_t], nt, nt).reshape(n_k, nt).to(dt) if k else None
             if k:
-                rank_update_upper_(self.P.upper(n_k), uh, uh, alpha=-s)
+                if self.Kh is None:
+                    rank_update_upper_(self.P.upper(n_k), uh, uh, alpha=-s)
+                else:
+                    self.Kh.rank_update(n_k, uh, uh, -s)
             if self.goal:
                 wqc = (rs * p.aq[:, c] - torch.einsum("mql,m->ql", self.wq, lam)) / lcc
                 Om = self._omega(wqc)
@@ -817,8 +875,8 @@ class GreedyState:
                     # M^{S+c} = M^S + uh z^T + z uh^T,  z_c = -sqrt(s) y_c + (s g_cc / 2) u_c
                     zc = -rs * (u2c[S_t] - rs * torch.einsum("amt,m->at", self.u[S_t], g)) + (0.5 * s * gcc) * uc[S_t]
                     zh = toeplitz(zc, nt, nt).reshape(n_k, nt).to(dt)
-                    rank_update_upper_(self.P2.upper(n_k), uh, zh)
-                    rank_update_upper_(self.P2.upper(n_k), zh, uh)
+                    rank_update_upper_(self._mt_upper(n_k), uh, zh)
+                    rank_update_upper_(self._mt_upper(n_k), zh, uh)
                     del zh
                 self.u2 = torch.cat([self.u2, u2c[:, None, :]], 1)
                 G2 = torch.zeros((k + 1, k + 1), dtype=sd, device=self.dev)
@@ -840,7 +898,10 @@ class GreedyState:
                 W2Rt = w2r.permute(0, 2, 1).reshape((k + 1) * nt, k + 1)
                 mraw = mraw + diag_cumsum((URt @ w2r[k] + W2Rt @ ur[k]).view(k + 1, nt, nt))
 
-            self._set_border(self.P.upper(n_new), s * raw, unit_diag=True)
+            if self.Kh is None:
+                self._set_border(self.P.upper(n_new), s * raw, unit_diag=True)
+            else:
+                self.Kh.set_border(n_k, (s * raw[:k]).reshape(n_k, nt), self.eye + (0.5 * s) * (raw[k] + raw[k].T))
         else:
             # No velocity: Kt only gains a border, so the factor is bordered in place (fp64 arithmetic)
             # and Kt itself is not stored:  Y = Lt^-1 (s C_{S,c}),  Lc Lc^T = I + s C_cc - Y^T Y.
@@ -942,6 +1003,9 @@ def build_parser():
                     help="standard A in single precision: arithmetic of the per-candidate solves and of Mt X "
                          "(double: fp64 accumulation of the fp32-stored factor and Mt; mixed: fp64 solves, fp32 Mt X; "
                          "single: all fp32 -- not accurate without velocity)")
+    ap.add_argument("--kt_host", action="store_true",
+                    help="paired velocity: keep Kt in host memory and stream it through the GPU once per step "
+                         "(standard A then needs one (k nt)^2 GPU array instead of two)")
     ap.add_argument("--recompute_objective", action="store_true",
                     help="standard A restart: recompute tr(K^-1 M) of the restart set (2 n^3 work) instead of "
                          "continuing from the checkpointed value")
@@ -1077,7 +1141,8 @@ def main(argv=None):
                 abort(f"a_tensor has {vel['a'].shape[2]} lags, fewer than nt = {prob.nt}")
             prob.set_velocity_tensors(**vel)
             del vel
-        state = GreedyState(prob, obj, args.velocity, dtype, capacity=budget, stda_arith=args.stda_arith)
+        state = GreedyState(prob, obj, args.velocity, dtype, capacity=budget, stda_arith=args.stda_arith,
+                            kt_host=args.kt_host)
         prob.Gq = None  # the state keeps its own conditioned copy
     except SystemExit:
         raise
