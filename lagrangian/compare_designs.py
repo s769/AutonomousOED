@@ -15,8 +15,8 @@ import lagr_common as lc
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--designs-dir", default=lc.OUT + "/designs")
-ap.add_argument("--sizes", type=int, nargs="*", default=[25, 50, 64, 100])
-ap.add_argument("--cross-eval", nargs="*", default=[], help="cross_eval.py JSON files to merge in")
+ap.add_argument("--sizes", type=int, nargs="*", default=[25, 50, 100, 175])
+ap.add_argument("--xeval-dir", default=lc.OUT + "/xeval", help="cross_eval_gpu.py outputs (xeval_<tag>_<objective>.json)")
 ap.add_argument("--out", default=lc.OUT + "/matrix32_compare.json")
 args = ap.parse_args()
 
@@ -92,10 +92,17 @@ for k in args.sizes:
         ds.append(0.5 * (d.min(axis=1).mean() + d.min(axis=0).mean()))
     out["random_baseline"][str(k)] = {"jaccard": float(np.mean(js)), "dist_km": float(np.mean(ds))}
 
-out["cross_eval"] = {}
-for f in args.cross_eval:
+# cross-evaluation: value[setup tag][objective][design][k], and the same relative to the design that
+# was selected for exactly that setup and objective ("own" design): efficiency = value / own value.
+import glob
+out["xeval"], out["efficiency"] = {}, {}
+for f in sorted(glob.glob(f"{args.xeval_dir}/xeval_*.json")):
     z = json.load(open(f))
-    out["cross_eval"].setdefault(z["tag"], {}).update({r["name"]: {q: r[q] for q in ("logdet", "qvar", "mvar", "f_A", "at")} for r in z["results"]})
+    tag, obj = z["tag"], z["objective"]
+    out["xeval"].setdefault(tag, {})[obj] = z["values"]
+    own = z["values"].get(f"{obj}_{tag}", {})
+    out["efficiency"].setdefault(tag, {})[obj] = {
+        d: {k: (v / own[k] if k in own and own[k] else None) for k, v in vals.items()} for d, vals in z["values"].items()}
 json.dump(out, open(args.out, "w"))
 
 print("designs present:", sum(1 for c in configs if c["n"]), "of", n, "; sizes:", {c["name"]: c["n"] for c in configs if c["n"] < max(args.sizes)})
