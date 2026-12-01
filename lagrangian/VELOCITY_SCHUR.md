@@ -96,10 +96,10 @@ Per candidate this costs two triangular solves with `nt` right-hand sides plus G
 append to `Lam`, `u`, `wq`; `Kt <- Kt - s uh_S uh_S^T` bordered with the new block; refactor (or
 block-downdate) `Lt`.
 
-Memory: `Kt` and `Lt` (`(k nt)^2` each); `Bt` and `E0` (`k nt x nq` each) and, for goal D, `Gt` and the
-factor of `Gq_post(S)` (`nq x nq`, fp64) for the goal objectives; `Mt` and `Q` (`(k nt)^2` each) for
-standard A; and the tensors `u`, `u2` (`600 x k x nt`), `wq` (`k x nq x 420`). Nothing of size
-`(2 k nt)^2`.
+Memory: `Kt` and `Lt` (one triangle each, see "Memory layout" below); `Bt` and `E0` (`k nt x nq` each)
+and, for goal D, `Gt` and the factor of `Gq_post(S)` (`nq x nq`, fp64) for the goal objectives; `Mt`
+(one triangle) for standard A; and the tensors `u`, `u2` (`600 x k x nt`), `wq` (`k x nq x 420`).
+Nothing of size `(2 k nt)^2`.
 
 ### Standard A for a candidate
 
@@ -117,7 +117,9 @@ The objective of `S + c` is this trace **plus the velocity term** `nt tr(G2_new)
 not the objective). Without velocity this reduces to `gain(c) = tr(Lc^-1 R_c Lc^-T)`.
 
 Every formula above was checked literally (dense numpy, fp64) against brute force on the synthetic
-problem of `tests/test_select_velocity.py`; they are correct as written.
+problem of `tests/test_select_velocity.py`; they are correct as written. The code does **not** use
+`Q`: see the residual-Gram form in the next section, which needs neither `Q` nor its `2 n^3`
+recomputation per step and is far better behaved in single precision.
 
 ## What `select_velocity.py` computes: one bordered block of 2 nt rows
 
@@ -144,32 +146,69 @@ symmetric positive definite and is factored in fp64, and the three objectives sh
 `M^S[(i,.),(i',.)] = M + diag_cumsum(u[i]^T w2[i'] + w2[i]^T u[i'])`) and
 `y_c[i] = u2_c[i] - sqrt(s) sum_m g_mc u[i, m]` (`z_c = -sqrt(s) y_c + (s g_cc / 2) u_c`):
 
-    N  = Lt^-1 [ M^S_{S,c} , T(y_c[S]) ]                  M0 = [[ M^S_cc , T(y_c[c]) ], [ . , g_cc I ]]
-    Rc = M0 - F^T N - N^T F + F^T Q F                     gain = tr(Kc^-1 Rc)      (velocity term included)
+    Mc = [ M^S_{S,c} , T(y_c[S]) ]   (k nt x 2 nt)        M0 = [[ M^S_cc , T(y_c[c]) ], [ . , g_cc I ]]
+    X  = Lt^-T F = Kt^-1 R                                Z  = [ -X ; I ]
+    Rc = Z^T M_hat Z = M0 - X^T Mc - Mc^T X + X^T Mt X    gain = tr(Kc^-1 Rc)      (velocity term included)
+
+`Rc` is the Gram matrix (in the `G G^*` inner product) of the new rows minus their `K`-regression on the
+rows of `S`; `M_hat = [[Mt, Mc], [Mc^T, M0]]`. It equals `M0 - F^T N - N^T F + F^T Q F` with
+`N = Lt^-1 Mc`, `Q = Lt^-1 Mt Lt^-T` (the form used until 2026-11-30), but only `Mt` itself is kept:
+per candidate one forward and one backward solve with `2 nt` right-hand sides and one symmetric product
+`Mt X`, no `Q`, and nothing of order `n^3` per step besides the factorisation of `Kt`.
 
 The conditioned strips are never stored for the 600 candidates: `sum_m P(x_m, y_m)` is the diagonal
 cumulative sum of `X^T Y`, so `C^S_{S,c} = C_{S,c} - diag_cumsum(U~_S u[c])` with `U~_S` the `k nt x k`
 matrix of `u[S]`: `O(k^2 nt^2)` per candidate, against `O(k^2 nt^3)` for the triangular solve. Each rank
 keeps the raw strips `C[S, c]` (and `M[S, c]`) of its own candidates in host memory and reads one
 row block per selected sensor. After a pick: `Kt <- Kt - s uh uh^T` bordered with the new column,
-`Bt <- Bt - uh Om`, `Mt <- Mt + uh z^T + z uh^T`, `Gt <- Gt - Om^T Om`, then one Cholesky of `Kt`,
-`E0 = Lt^-1 (s Bt)` and `Q = Lt^-1 Mt Lt^-T`.
+`Bt <- Bt - uh Om`, `Mt <- Mt + uh z^T + z uh^T`, `Gt <- Gt - Om^T Om`, then one Cholesky of `Kt` and
+`E0 = Lt^-1 (s Bt)`.
 
-`--velocity none` is the same code with the `nt` rows `[p_c]` only (no `u`, `Lam`, `wq`).
+`--velocity none` is the same code with the `nt` rows `[p_c]` only (no `u`, `Lam`, `wq`). `Kt` then
+only gains a border when a sensor is added, so `Lt` is bordered in place (`Y = Lt^-1 (s C_{S,c})`,
+`Lc Lc^T = I + s C_cc - Y^T Y`, fp64 arithmetic) and `Kt` is never stored.
+
+### Memory layout
+
+`Lt` is lower triangular and `Kt`, `Mt` are symmetric, so each needs one triangle. `PackedStore` is one
+`n x (n + 1)` array (`n = budget * nt`, allocated once, never copied when the design grows) in which
+entry `(i, j)` of a lower triangle lives in column `j` and entry `(i, j)` of an upper triangle in
+column `j + 1`; every kernel (panel triangular solves, the left-looking Cholesky, the symmetric
+product, rank updates, borders) reads and writes only the triangle it owns.
+
+| run | GPU arrays of `n^2` entries | contents |
+|---|---|---|
+| D, goal D, goal A (paired) | 1 | `Lt` (lower), `Kt` (upper) |
+| D, goal D, goal A, standard A (no velocity) | 1 | `Lt` (lower), `Mt` (upper, standard A) |
+| standard A, paired | 2 | `Lt`, `Kt`; `Mt` |
+| standard A, paired, `--kt_host` | 1 | `Lt` (lower), `Mt` (upper); `Kt` in host memory |
+
+`Kt` is walked once per greedy step, in row panels: the rank-`nt` downdate and then the left-looking
+factorisation (block column `j` of the factor needs row panel `j` of the upper triangle). With
+`--kt_host` it therefore lives in pinned host memory (`HostUpper`); the downdate is queued and applied
+to each panel as the factorisation reads it (one host -> GPU -> host pass per step). Before this layout
+standard A kept four arrays (`Kt`, `Lt`, `Mt`, `Q`), the other objectives two.
 
 Precision: `u`, `wq`, `Lam`, the conditioned strips and all `2nt x 2nt` / `nq x nq` matrices are fp64; `Kt`,
 `Lt`, `Bt`, `E0`, `Mt`, `Q` and the triangular solves are fp32 (`--precision double` makes everything fp64).
 Two things turned out to matter in single precision (found on the real operators, not in the tests):
 
+* **Standard A must not go through `Q = Lt^-1 Mt Lt^-T` in single precision.** With the fp64-arithmetic
+  factor but fp32 two-sided solves for `Q` and `N`, pressure-only standard A gains were wrong by 1-4 %
+  (Eulerian) and 1e-3 (Lagrangian) at 100 sensors, 420 s: `Lt^-1` applied to `Mt` (dynamic range 1e11)
+  loses the small part that `tr(K^-1 M)` is made of. In the residual-Gram form `Rc = Z^T M_hat Z` the
+  regression coefficients `X = Kt^-1 R` are O(1) and `Mt` enters only through one product; the same
+  gains are then right to 5e-5 even in pure fp32 arithmetic and to 1e-5 with the default
+  `--stda_arith double`, which does the two solves and `Mt X` in fp64 arithmetic on the fp32-stored
+  factor and `Mt` (products of stored entries are exact in fp64; 5-8 % more time per candidate).
 * **The factorisation of `Kt` must use double-precision arithmetic.** `Kt = I + s C` has eigenvalues from
   1 (the noise floor) to ~1e5, and cuSOLVER `spotrf` has a backward error of ~3e-7 `|K|`, i.e. a few
   percent of the noise floor: at 14 sensors `E0` was wrong by 2e-3, the goal A value by 5e-4 and single
   goal A gains by up to 2e-3; at 100 sensors (420 s) standard A gains were wrong by 3e-3 (paired) and
-  1.6e-2 (pressure only). `cholesky_fp64_arith` builds the factor block column by block column,
+  1.6e-2 (pressure only). `cholesky_packed_` builds the factor block column by block column,
   accumulating the products of the stored single-precision columns in double precision: backward error
   3e-8 `|K|` (the rounding of the stored `Kt`), as good as a double factorisation of the stored matrix,
   no extra `n^2` memory, about 2.5x the time of `spotrf` (a small part of a step).
-  `--factor_arith single` restores `spotrf`.
 * **Reported objective values are sums of per-step gains**, not functions of the retained factor; the
   objective recomputed from the state is printed with `--verbose` as a consistency check.
 
@@ -238,31 +277,80 @@ every case; relative error of the fp32 gains:
 | paired standard A | 6e-5 | 1e-4 |
 | pressure-only standard A | 1e-3 (state value off by 0.5 %) | **1-4 %** (state value off by 1 %) |
 
-The last row is the ill-conditioning of `tr(K^-1 M)` without the velocity conditioning (Eulerian `K`:
-condition number ~1e8; `M`: dynamic range ~1e11) in the fp32 triangular solves; `oed_run.py` therefore
-runs standard A in double precision (`precision_standard_a: double`), which costs ~15 % time and twice
-the GPU memory.
+The last row is the `Q`-form of standard A (four `n^2` arrays, fp32 two-sided solves) that was in use
+when this table was measured. **With the residual-Gram form and the packed fp32 storage** the same test
+(same prefixes, next two picks, against the fp64 gains of the old path) gives identical picks and
 
-## Cost (16 A100 GPUs = 4 nodes, single precision, final code)
+| standard A, fp32 storage | Lagrangian | Eulerian | GPU peak at 102 x 420 |
+|---|---|---|---|
+| pressure only, `--stda_arith double` (default) | 2e-8, 2e-8 | 2e-6, 5e-6 | 9.4 GB (fp64 `Q`-form: 60 GB) |
+| pressure only, `--stda_arith single` | 9e-6, 3e-6 | 5e-5, 5e-6 | 8.5 GB |
+| paired, default | 6e-6, 3e-6 | 1e-5, 2e-6 | 20.5 GB (fp64 `Q`-form: 63 GB) |
+| paired, `--kt_host` | 6e-6, 3e-6 | 1e-5, 2e-6 | 13.1 GB |
 
-Per greedy step: one fp64-arithmetic factorisation of `Kt` plus `E0` (and `Q`) on every rank, and for
-each of the rank's ~38 candidates one triangular solve with `2 nt` right-hand sides (`4 nt` for
-standard A). Both grow like `k^2`-`k^2.3`; scoring and the per-step update take about equal time.
+so `oed_run.py` runs standard A with single-precision storage again (`precision_standard_a: single`).
+Full standard A runs in this mode were checked at the end: the final design was rebuilt in double
+precision and `tr(K^-1 M)` recomputed from that state (`--precision double --recompute_objective`),
+against the sum of the fp32 run's gains:
 
-| run (paired) | 25 | 50 | 100 | 150 | 175 | total | GPU peak at the end |
+| full run (Lagrangian) | sum of fp32 gains | fp64 `tr(K^-1 M)` of the design | rel. diff. |
+|---|---|---|---|
+| 256 s, 175 sensors, pressure only | 362.20325373 | 362.20325373 | < 1e-10 |
+| 256 s, 175 sensors, paired | 414.30105371 | 414.30016229 | 2e-6 |
+| 420 s, 100 sensors, pressure only | 520.30137086 | 520.30137077 | 2e-10 |
+| 420 s, 100 sensors, paired (`--kt_host`) | 633.91535362 | 633.91547886 | 2e-7 |
+
+The D and goal objectives were re-verified on the packed storage: the six budget-15 paired runs and the
+three pressure-only 20-pick runs give the same sequences as before and values within 1e-6 of the fp64
+evaluator; the paired 175-sensor runs at 256 s select the same 175 sensors (D 426568.422 against
+426568.272 fp64, goal D 24303.586 against 24303.563); at 100 sensors, 420 s the next two gains agree
+with fp64 to 2e-7 (D) and 2e-5 (goal D), Lagrangian and Eulerian.
+
+## Cost (16 A100 GPUs with 40 GB = 4 nodes, single-precision storage, packed layout)
+
+Per greedy step: one fp64-arithmetic factorisation of `Kt` (paired runs; a border solve without
+velocity) plus `E0` for the goal objectives on every rank, and for each of the rank's ~38 candidates
+one triangular solve with `2 nt` right-hand sides (standard A: a forward and a backward solve in fp64
+arithmetic and one product with `Mt`). Seconds per step at `k` sensors, and GPU peak:
+
+| run | 25 | 50 | 100 | 150 | 175 | total | GPU peak |
 |---|---|---|---|---|---|---|---|
-| 256 s, D, s/step | 0.4 | 0.6 | 1.9 | 4.3 | 6.0 | 368 s for 175 | 19.3 GB |
-| 256 s, goal D | 1.0 | 1.6 | 3.6 | 6.8 | 8.8 | 632 s for 175 | 23.0 GB |
-| 256 s, goal A | 0.6 | 1.2 | 3.1 | 6.3 | 8.3 | 547 s for 175 | 21.6 GB |
-| 420 s, D | 0.7 | 2.1 | 7.6 | 18.6 | 27 | 259 s for 100; ~26 min for 175 (projected) | 18 GB at 100, 48.8 GB at 175 |
-| 420 s, goal D | 1.9 | 3.8 | 11 | 24.5 | 34 | 441 s for 100; ~37 min for 175 (projected) | 22 GB at 100, 53.0 GB at 175 |
-| 420 s, standard A (fp64) | | | 29 | | | ~20 min for 100 (projected) | 63 GB at 100 |
+| 256 s, paired D | 0.3 | 0.7 | 1.8 | 3.9 | 5.3 | 338 s for 175 | 11.3 GB |
+| 256 s, paired goal D | 1.0 | 1.6 | 3.3 | 6.3 | 8.1 | 598 s for 175 | 14.9 GB |
+| 256 s, standard A, pressure only | 0.6 | 1.2 | 3.1 | 5.7 | 7.0 | 516 s for 175 | 9.9 GB |
+| 256 s, standard A, paired | 0.8 | 1.8 | 5.1 | 10.5 | 13.9 | 903 s for 175 | 20.6 GB |
+| 420 s, paired D | | 2.0 | 6.5 | 15.8 | 21.3 | ~20 min for 175 (projected) | 27.2 GB at 175 |
+| 420 s, paired goal D | | 3.9 | 9.7 | 21.5 | 27.7 | ~30 min for 175 (projected) | 32.0 GB at 175 |
+| 420 s, standard A, pressure only | 1.3 | 3.3 | 10.2 | 21.5 | 27.1 | 402 s for 100; ~31 min for 175 (projected) | 9.0 GB at 100, 25.1 GB at 175 |
+| 420 s, standard A, paired | | 5.9 | 20 | 44 | | | 20.5 GB at 102, 40.2 GB at 152 |
+| 420 s, standard A, paired, `--kt_host` | 2.0 | 6.0 | 20.4 | 46 | 57.7 | 760 s for 100; ~58 min for 175 (projected) | 12.8 GB at 100, 30.0 GB at 175 |
 
-(420 s rows beyond 100 sensors are two-step samples restarted from a 50 / 100 / 150 / 173-sensor prefix;
-rebuilding the state for 173 sensors takes ~2 min.) So a budget-175 paired run costs 0.4-0.7 node-hours
-at 256 s on 40 GB GPUs and 1.8-2.5 node-hours at 420 s, where the last ~25-35 sensors need 80 GB GPUs
-(40 GB GPUs hold D up to ~150 and the goal objectives up to ~140 sensors). The naive `2 nt` blocks need
-4x the factor memory (86 GB at 175 x 420 for the factor alone) and, for the goal objectives, a solve
-with all 8820 QoI columns per candidate: 146 s against 14 s for the first 15 sensors at 256 s.
-Standard A keeps four `(k nt)^2` matrices: 100 sensors at 420 s fit an 80 GB GPU in double precision,
-175 sensors at 420 s do not fit (91 GB in single precision); `Mt` would have to move to host memory.
+(256 s rows and the 420 s budget-100 standard A rows are full runs; the other 420 s entries are two-step
+samples restarted from a 50 / 100 / 150 / 173-sensor prefix with the store sized for that budget. The
+peak hardly changes during a run because the store is allocated for the budget at the start.
+Rebuilding the state for a restart at 173 sensors takes 1.5-2 min.)
+
+GPU peak in GB (decimal) is well described by `a n (n+1) 4e-9 + 1 + 6.5e-5 n` with `n = budget * nt` and
+`a` = 1 or 2 arrays, plus `7.1e-5 n + 1.5` for the goal objectives (`Bt`, `E0`, `Gq` factors) and 2.5 for
+paired standard A; this is the estimate in `oed_run.py`. Largest budget by that model (a 40 GB A100
+holds 42.9 GB, an 80 GB one 85.9 GB; 600 candidates; **bold** = run at that size or within 2 sensors):
+
+| objective | 40 GB, 420 s | 40 GB, 256 s | 80 GB, 420 s | 80 GB, 256 s | 196 GB (GB200), 420 s |
+|---|---|---|---|---|---|
+| paired D; standard A pressure only | ~215 (**175**: 27 / 25 GB) | ~350 (**175**) | ~310 | ~510 | ~490 |
+| paired goal D / goal A | ~190 (**175**: 32 GB) | ~315 (**175**) | ~290 | ~480 | ~470 |
+| standard A, paired | ~150 (**152**: 40.2 GB) | ~250 (**175**: 20.6 GB) | ~220 | ~365 | ~350 |
+| standard A, paired, `--kt_host` | ~210 (**175**: 30.0 GB) | ~345 | ~305 | ~500 | ~485 |
+
+So every objective reaches 175 sensors at 420 s on 40 GB GPUs (paired standard A with `--kt_host`, which
+`oed_run.py` switches on by itself), and on 80 GB or 196 GB GPUs also with everything stored in double
+precision where wanted (`--precision double` doubles the array term: paired standard A at 175 x 420
+is ~95 GB, i.e. GB200 only). Beyond the bold entries the numbers are the model, not runs; host memory
+(raw `K` / `M` strips of a rank's candidates, `Kt` with `--kt_host`: 22 + 9 GB per rank at 175 x 420)
+is not the limit on 256 GB nodes with 4 ranks.
+
+For reference, before the packed layout (two / four arrays): paired D 48.8 GB and goal D 53.0 GB at
+175 x 420 (80 GB GPUs for the last ~30 sensors), standard A 63 GB at 100 x 420 in double precision and
+no fit at 175. The naive `2 nt` blocks need 4x the factor memory (86 GB at 175 x 420 for the factor
+alone) and, for the goal objectives, a solve with all 8820 QoI columns per candidate: 146 s against
+14 s for the first 15 sensors at 256 s.

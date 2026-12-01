@@ -14,7 +14,8 @@ One file per experiment, consumed by `python oed_run.py <config>` (see its docst
 | `velocity.condition_selection` | `true`, `false` | select pressure sensors on the Schur complement given the channels, or only add them at evaluation |
 | `paths.m` | file | standard A-optimal (`criterion: A`, `goal_oriented: false`): `M = G G^*`, default `<paths.out>/M_<tag>_2d.h5` |
 | `budget`, `r_sq`, `precision` | | selection settings (`r_sq = 1e4` for Cascadia) |
-| `precision_standard_a` | `double`, `single` | precision of standard A-optimal runs (default `double`: in single precision the gains of pressure-only standard A were off by 1-4 % at 100 sensors, 420 s) |
+| `precision_standard_a` | `single`, `double` | storage precision of standard A-optimal runs. Default `single`: `select_velocity.py` does the sensitive per-candidate solves in fp64 arithmetic on fp32-stored arrays and reproduces the double-precision gains to 1e-5 (100 sensors, 420 s); `double` doubles the GPU memory |
+| `velocity.kt_host` | `auto`, `true`, `false` | paired runs: keep `Kt` in host memory and stream it through the GPU once per step. `auto` turns it on for paired standard A when that keeps the run on a smaller GPU class (175 sensors at 420 s then fit 40 GB GPUs) |
 | `slurm.cpu_constraint` | `cpu`, `gpu` | where the CPU-only build / evaluate stages run (`gpu` = a GPU node's CPUs, charged to `slurm.account_cpu`) |
 
 Eulerian full-window runs read `K_prior_4_2d_rebuilt.h5` directly (`K_prior_4_2d.h5` is corrupted and is

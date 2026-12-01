@@ -113,7 +113,7 @@ the small lag tensors `u`, `wq`, and scores a candidate as one bordered block of
 
     select_velocity.py K_<tag>_2d.h5 BUDGET --r_sq 1e4 --velocity {paired,none} [--lagrangian]
         --objective {doptimal,qoi,aqoi,aoptimal} [--h5_store_B B_<tag>.h5] [--h5_store_M M_<tag>_2d.h5]
-        [--checkpoint_file F] [--restart_from F] [--exclude_file F] [--precision double]
+        [--checkpoint_file F] [--restart_from F] [--exclude_file F] [--precision double] [--kt_host]
 
 * inputs are the **pressure-only** files (no `*_VP` files); the velocity terms come from
   `a_tensor_600_sensors.npz`, `gamma_red_600_sensors.npz`, `aq_tensor_600_sensors.npz` (and
