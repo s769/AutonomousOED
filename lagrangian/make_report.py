@@ -6,6 +6,9 @@
 The page embeds the designs, coordinates, pairwise overlaps, per-knob effects and the
 cross-evaluation, and draws: the effect of each knob, a two-design comparison map, small
 multiples of all 32 designs, and the cross-evaluation heat map.  No external resources.
+
+The page script was reviewed by hand but not run in a browser on Perlmutter (no JavaScript engine
+there); open the page once after changing it.
 """
 import argparse, json, os
 import numpy as np
