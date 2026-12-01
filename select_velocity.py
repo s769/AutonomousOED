@@ -87,54 +87,139 @@ def diag_cumsum(x):
     return z.view(*batch, r * (w + 1))[..., : r * w].view(*batch, r, w)[..., :c]
 
 
-def lower_solve(L, B):
-    """L^-1 B for lower-triangular L (handles the empty factor)."""
-    if L.shape[0] == 0:
-        return B.clone()
-    return torch.linalg.solve_triangular(L, B, upper=False)
+class PackedStore:
+    """One (cap, cap + 1) array for two n x n matrices that each need only a triangle: the lower
+    triangle (with diagonal) of ``lower(n)`` and the upper triangle (with diagonal) of ``upper(n)``
+    do not overlap -- entry (i, j) of the first lives in column j, of the second in column j + 1.
+    Used for the Cholesky factor Lt (lower) next to the symmetric Kt or Mt (upper).  The *other*
+    triangle of either view holds the neighbour's entries: every routine below reads and writes
+    only the triangle it owns.  Leading principal parts are views, so the store is allocated once
+    for the budget and nothing is copied when the design grows."""
+
+    def __init__(self, cap, dtype, device):
+        self.cap = int(cap)
+        self.A = torch.zeros((self.cap, self.cap + 1), dtype=dtype, device=device)
+
+    def lower(self, n):
+        return self.A[:n, :n]
+
+    def upper(self, n):
+        return self.A[:n, 1 : n + 1]
+
+    def ensure(self, n):
+        if n > self.cap:
+            cap = max(n, 2 * self.cap)
+            A = torch.zeros((cap, cap + 1), dtype=self.A.dtype, device=self.A.device)
+            A[: self.cap, : self.cap + 1] = self.A
+            self.A, self.cap = A, cap
+
+    def nbytes(self):
+        return self.A.numel() * self.A.element_size()
 
 
-def cholesky_fp64_arith(K, nb=2048, cb=4096):
-    """Lower Cholesky factor of a single-precision SPD matrix, computed in double precision
-    arithmetic and stored in single precision.  Returns (L, log det K).
+def _tri_mask(n, device, upper):
+    m = torch.ones((n, n), dtype=torch.bool, device=device)
+    return m.triu() if upper else m.tril()
 
-    K = I + s C has eigenvalues from 1 (the noise floor) to ~1e5 here, so the backward error of a
-    single-precision factorisation (measured 3e-7 |K| for cuSOLVER spotrf) is not small against the
-    noise floor: E0 = L^-1 (s B) came out wrong by 2e-3 and the goal-A value by 5e-4 at 14 sensors.
-    With double-precision accumulation of the block columns (left-looking; products of the stored
-    single-precision columns are exact in double) only the rounding of the stored entries is left:
-    3e-8 |K| backward, E0 to 2e-5, goal-A value to 3e-6 -- the same as a full double-precision
-    factorisation of the stored K, without its 2 n^2 extra words, at ~2.5x the time of spotrf.
-    Only the lower triangle of K is read."""
-    n = K.shape[0]
-    L = torch.empty_like(K)
+
+def _sym_from_upper(d):
+    """Full symmetric block from a block whose upper triangle (with diagonal) is valid."""
+    return torch.triu(d) + torch.triu(d, 1).T
+
+
+def set_upper_(U, r0, blk):
+    """Write the upper triangle (with diagonal) of the square block ``blk`` at U[r0:, r0:] (to its end)."""
+    dst = U[r0 : r0 + blk.shape[0], r0 : r0 + blk.shape[1]]
+    dst.copy_(torch.where(_tri_mask(blk.shape[0], U.device, True), blk.to(U.dtype), dst))
+
+
+def set_lower_(L, r0, blk):
+    dst = L[r0 : r0 + blk.shape[0], r0 : r0 + blk.shape[1]]
+    dst.copy_(torch.where(_tri_mask(blk.shape[0], L.device, False), blk.to(L.dtype), dst))
+
+
+def solve_lower_(L, B, nb=2048):
+    """B <- L^-1 B in place, panel by panel.  Only the lower triangle of the (possibly strided) view
+    L is read.  The arithmetic is that of B: with a double-precision B and a single-precision L the
+    products of the stored entries are exact and accumulate in double precision."""
+    n = L.shape[0]
+    for j0 in range(0, n, nb):
+        j1 = min(n, j0 + nb)
+        if j0:
+            B[j0:j1].addmm_(L[j0:j1, :j0].to(B.dtype), B[:j0], alpha=-1.0)
+        D = torch.tril(L[j0:j1, j0:j1]).to(B.dtype)
+        B[j0:j1] = torch.linalg.solve_triangular(D, B[j0:j1], upper=False)
+    return B
+
+
+def solve_lower_t_(L, B, nb=2048):
+    """B <- L^-T B in place (same conventions as solve_lower_)."""
+    n = L.shape[0]
+    for j0 in reversed(range(0, n, nb)):
+        j1 = min(n, j0 + nb)
+        if j1 < n:
+            B[j0:j1].addmm_(L[j1:, j0:j1].to(B.dtype).T, B[j1:], alpha=-1.0)
+        D = torch.tril(L[j0:j1, j0:j1]).to(B.dtype)
+        B[j0:j1] = torch.linalg.solve_triangular(D.T, B[j0:j1], upper=True)
+    return B
+
+
+def cholesky_packed_(U, L, nb=2048, cb=4096):
+    """Left-looking block Cholesky in double-precision arithmetic: reads the upper triangle of the
+    symmetric K from the view U and writes the factor into the lower triangle of the view L (the
+    two slots of one PackedStore, or any two arrays).  Returns log det K.
+
+    K = I + s C has eigenvalues from 1 (the noise floor) to ~1e5 (1e8 for Eulerian pressure), so the
+    backward error of a single-precision factorisation (measured 3e-7 |K| for cuSOLVER spotrf) is
+    not small against the noise floor.  Accumulating the block columns in double precision from the
+    stored single-precision columns (their products are exact in double) leaves only the rounding
+    of the stored entries: 3e-8 |K|, as good as a double-precision factorisation of the stored K."""
+    n = U.shape[0]
     f64 = torch.float64
     logdet = 0.0
     for j0 in range(0, n, nb):
         j1 = min(n, j0 + nb)
-        col = K[j0:, j0:j1].to(f64)
+        b = j1 - j0
+        col = torch.empty((n - j0, b), dtype=f64, device=U.device)
+        col[:b] = _sym_from_upper(U[j0:j1, j0:j1].to(f64))
+        if j1 < n:
+            col[b:] = U[j0:j1, j1:].T
         for c0 in range(0, j0, cb):
             c1 = min(j0, c0 + cb)
             col.addmm_(L[j0:, c0:c1].to(f64), L[j0:j1, c0:c1].to(f64).T, alpha=-1.0)
-        Ljj = torch.linalg.cholesky(col[: j1 - j0])
+        Ljj = torch.linalg.cholesky(col[:b])
         logdet += float(2.0 * torch.log(Ljj.diagonal()).sum())
-        L[:j0, j0:j1] = 0
-        L[j0:j1, j0:j1] = Ljj
+        set_lower_(L, j0, Ljj)
         if j1 < n:
-            L[j1:, j0:j1] = torch.linalg.solve_triangular(Ljj, col[j1 - j0 :].T, upper=False).T
-    return L, logdet
+            L[j1:, j0:j1] = torch.linalg.solve_triangular(Ljj, col[b:].T, upper=False).T
+    return logdet
 
 
-def _two_sided_solve_(L, A, block=4096):
-    """A <- L^-1 A L^-T in place, in column / row panels (bounds the temporaries)."""
-    n = A.shape[0]
-    for j0 in range(0, n, block):
-        j1 = min(n, j0 + block)
-        A[:, j0:j1] = torch.linalg.solve_triangular(L, A[:, j0:j1], upper=False)
-    for i0 in range(0, n, block):
-        i1 = min(n, i0 + block)
-        A[i0:i1, :] = torch.linalg.solve_triangular(L, A[i0:i1, :].T, upper=False).T
-    return A
+def symm_upper_mm(U, X, nb=2048):
+    """M X for the symmetric M whose upper triangle (with diagonal) is stored in the view U.
+    Arithmetic of X (double-precision X with single-precision U: exact products, fp64 sums)."""
+    n = U.shape[0]
+    out = torch.zeros_like(X)
+    for p0 in range(0, n, nb):
+        p1 = min(n, p0 + nb)
+        out[p0:p1].addmm_(_sym_from_upper(U[p0:p1, p0:p1].to(X.dtype)), X[p0:p1])
+        if p1 < n:
+            R = U[p0:p1, p1:].to(X.dtype)
+            out[p0:p1].addmm_(R, X[p1:])
+            out[p1:].addmm_(R.T, X[p0:p1])
+    return out
+
+
+def rank_update_upper_(U, A, B, alpha=1.0, nb=4096):
+    """U += alpha A B^T on the upper triangle (with diagonal) only."""
+    n = U.shape[0]
+    for p0 in range(0, n, nb):
+        p1 = min(n, p0 + nb)
+        if p1 < n:
+            U[p0:p1, p1:].addmm_(A[p0:p1], B[p1:].T, alpha=alpha)
+        d = U[p0:p1, p0:p1]
+        d.add_(torch.triu(A[p0:p1] @ B[p0:p1].T), alpha=alpha)
+    return U
 
 
 def _gram64(E, block=4096):
@@ -400,8 +485,8 @@ class GreedyState:
     matrices are fp64) rather than functions of the fp32 factor; in fp64 the two agree to round-off.
     """
 
-    def __init__(self, prob, objective, velocity="paired", dtype=torch.float32, factor64=True):
-        self.factor64 = bool(factor64)  # single precision: factor Kt with double-precision arithmetic
+    def __init__(self, prob, objective, velocity="paired", dtype=torch.float32, capacity=None,
+                 stda_arith="double"):
         if objective not in OBJECTIVES:
             raise ValueError(f"objective must be one of {OBJECTIVES}")
         if velocity not in ("none", "paired"):
@@ -414,7 +499,19 @@ class GreedyState:
         self.S = []
         z = lambda *shape, dt=self.sd: torch.zeros(shape, dtype=dt, device=self.dev)
         self.eye = torch.eye(self.nt, dtype=self.sd, device=self.dev)
-        self.Kt, self.Lt = z(0, 0, dt=dtype), None
+        # Retained square matrices, allocated once for ``capacity`` sensors (grown by doubling if exceeded):
+        #   P  lower: Lt (Cholesky factor of Kt);  upper: Kt (paired) -- or Mt when there is no velocity,
+        #             where Lt is bordered in place and Kt itself is never needed again
+        #   P2 upper: Mt (standard A with paired velocity)
+        self.cap = int(capacity) if capacity else 4
+        self.P = PackedStore(self.cap * self.nt, dtype, self.dev)
+        self.P2 = PackedStore(self.cap * self.nt, dtype, self.dev) if (self.stda and self.paired) else None
+        self.logdet_kt = 0.0
+        # standard A: arithmetic of the two triangular solves and of Mt X for a candidate
+        # ("double" = fp64 accumulation of the fp32-stored operands; "mixed" = fp64 solves, fp32 Mt X)
+        self.solve64 = stda_arith in ("double", "mixed") or dtype == torch.float64
+        self.mx64 = stda_arith == "double" or dtype == torch.float64
+        self._value = self._base = None
         if self.paired:
             self._need(prob.a is not None and prob.gamma is not None, "a_tensor and gamma_red")
             self.Lam, self.u = z(0, 0), z(self.n, 0, self.nt)
@@ -432,7 +529,6 @@ class GreedyState:
                 self.logdet_gq = _logdet_spd(self.Gt)
                 self._need(math.isfinite(self.logdet_gq), "a positive definite Gamma_q")
         if self.stda:
-            self.Mt, self.Q = z(0, 0, dt=dtype), None
             if self.paired:
                 self._need(prob.a2 is not None and prob.gamma2 is not None, "a2_tensor and gamma2_red")
                 self.u2, self.G2 = z(self.n, 0, self.nt), z(0, 0)
@@ -445,8 +541,8 @@ class GreedyState:
 
     # -- per-step quantities ----------------------------------------------------------------
     def _drop_factors(self):
-        self.Lt = self.E0 = self.Q = None
-        self.gp = None
+        self.E0 = self.gp = None
+        self._value = self._base = None
         for name in ("lam_all", "lamcc", "uS", "USt", "w2", "W2St", "u2S", "g_all", "gcc_all", "S_t"):
             setattr(self, name, None)
         if self.dev.type == "cuda":
@@ -457,18 +553,11 @@ class GreedyState:
         self._drop_factors()
         p, s, nt, sd, k = self.p, self.s, self.nt, self.sd, len(self.S)
         self.S_t = torch.as_tensor(self.S, dtype=torch.long, device=self.dev)
-        if k and self.dt == torch.float32 and self.factor64:
-            self.Lt, self.logdet_kt = cholesky_fp64_arith(self.Kt)
-        elif k:
-            # F-ordered copy of the symmetric Kt: the factorisation then runs in place.
-            self.Lt = self.Kt.t().clone()
-            torch.linalg.cholesky(self.Lt, out=self.Lt)
-            self.logdet_kt = float(2.0 * torch.log(self.Lt.diagonal().to(sd)).sum())
-        else:
-            self.Lt = torch.zeros((0, 0), dtype=self.dt, device=self.dev)
-            self.logdet_kt = 0.0
+        n = k * nt
+        if self.paired:  # without velocity the factor was bordered in append()
+            self.logdet_kt = cholesky_packed_(self.P.upper(n), self.P.lower(n)) if k else 0.0
         if self.goal:
-            self.E0 = lower_solve(self.Lt, self.Bt).mul_(s)
+            self.E0 = solve_lower_(self.P.lower(n), self.Bt * s)
             if self.obj == "qoi":
                 G0 = _gram64(self.E0)
                 self.e0sq = float(G0.diagonal().sum())
@@ -486,12 +575,6 @@ class GreedyState:
             else:
                 self.e0sq = float(sum(float((self.E0[r : r + 8192].to(sd) ** 2).sum())
                                       for r in range(0, self.E0.shape[0], 8192)))
-        if self.stda:
-            if k:
-                self.Q = _two_sided_solve_(self.Lt, self.Mt.clone())
-                self.trq = float(self.Q.diagonal().to(sd).sum())
-            else:
-                self.Q, self.trq = torch.zeros((0, 0), dtype=self.dt, device=self.dev), 0.0
         if self.paired:
             gS = s * p.gamma[self.S_t]  # (k, n)
             self.lam_all = torch.linalg.solve_triangular(self.Lam, gS, upper=False) if k else gS
@@ -510,9 +593,43 @@ class GreedyState:
                 self.g_all = (g2t - G2lam) / self.lamcc  # new column of G2 = Lam^-1 Gamma2 Lam^-T
                 self.gcc_all = (p.gamma2.diagonal() - 2.0 * (self.lam_all * g2t).sum(0)
                                 + (self.lam_all * G2lam).sum(0)) / self.lamcc ** 2
-        self.value = self.base = self._value()
+        if not self.stda:  # standard A: tr(Kt^-1 Mt) costs 2 n^3; computed only when somebody asks
+            self._value = self._compute_value()
 
-    def _value(self):
+    @property
+    def value(self):
+        if self._value is None:
+            self._value = self._compute_value()
+        return self._value
+
+    @property
+    def base(self):
+        return self.value if self._base is None else self._base
+
+    @base.setter
+    def base(self, v):
+        self._base = float(v)
+
+    def _mt_upper(self, n):
+        return (self.P2 if self.paired else self.P).upper(n)
+
+    def _trace_kinv_m(self, cb=1024):
+        """tr(Kt^-1 Mt) from the retained factor and the upper triangle of Mt (fp64 arithmetic)."""
+        n, sd = len(self.S) * self.nt, self.sd
+        L, Mu, tr = self.P.lower(n), self._mt_upper(n), 0.0
+        for c0 in range(0, n, cb):
+            c1 = min(n, c0 + cb)
+            cols = torch.empty((n, c1 - c0), dtype=sd, device=self.dev)
+            if c0:
+                cols[:c0] = Mu[:c0, c0:c1]
+            cols[c0:c1] = _sym_from_upper(Mu[c0:c1, c0:c1].to(sd))
+            if c1 < n:
+                cols[c1:] = Mu[c0:c1, c1:].T
+            solve_lower_t_(L, solve_lower_(L, cols))
+            tr += float(cols[c0:c1].diagonal().sum())
+        return tr
+
+    def _compute_value(self):
         s, nt = self.s, self.nt
         vel = 2.0 * nt * float(torch.log(self.Lam.diagonal()).sum()) if self.paired else 0.0
         if self.obj == "doptimal":  # log det of the (paired) data-space Hessian
@@ -522,7 +639,7 @@ class GreedyState:
         if self.obj == "aqoi":  # tr(Gq - Gq_post) / s
             return self.trWW / s + self.e0sq / s ** 2
         g2 = nt * float(self.G2.diagonal().sum()) if self.paired else 0.0
-        return g2 + self.trq  # tr(K_paired^-1 M_paired)
+        return g2 + self._trace_kinv_m()  # tr(K_paired^-1 M_paired)
 
     # -- one candidate ----------------------------------------------------------------------
     def _new_slices(self, c, rows_u, rows_idx, lam, lcc):
@@ -574,14 +691,16 @@ class GreedyState:
                     MS = p.m_cross(c).to(sd) + diag_cumsum((self.USt @ w2c + self.W2St @ ucr).view(k, nt, nt))
                     y_S = (p.a2[self.S_t, c] - torch.einsum("amt,m->at", self.u2S, lam)) / lcc \
                         - rs * torch.einsum("amt,m->at", self.uS, g)
-                    cols += [MS.reshape(k * nt, nt), toeplitz(y_S, nt, nt).reshape(k * nt, nt)]
+                    mcols = [MS.reshape(k * nt, nt), toeplitz(y_S, nt, nt).reshape(k * nt, nt)]
             else:
                 M0 = Mcc
                 if k:
-                    cols += [p.m_cross(c).to(sd).reshape(k * nt, nt)]
+                    mcols = [p.m_cross(c).to(sd).reshape(k * nt, nt)]
         if k:
-            FN = lower_solve(self.Lt, torch.cat(cols, 1).to(dt))
-            Fm = FN[:, :w]
+            L = self.P.lower(k * nt)
+            R = torch.cat(cols, 1)
+            # F = Lt^-1 R; standard A solves in fp64 arithmetic (R stays fp64), the others in fp32
+            Fm = solve_lower_(L, R if (self.stda and self.solve64) else R.to(dt))
             Fd = Fm.to(sd)  # the small Gram matrices are accumulated in fp64
             Kc = K0 - Fd.T @ Fd
         else:
@@ -618,8 +737,15 @@ class GreedyState:
                     return NEG_INF
         else:
             if k:
-                X = Fd.T @ FN[:, w:].to(sd)
-                Rc = M0 - X - X.T + Fd.T @ (self.Q @ Fm).to(sd)
+                # Rc = Z^T M_hat Z, Z = [-X; I], X = Kt^-1 R: the Gram matrix of the new rows of G minus
+                # their K-regression on the rows of S.  No Q = Lt^-1 Mt Lt^-T is kept.
+                del Fd
+                X = solve_lower_t_(L, Fm)  # in place: Fm is not needed any more
+                Mu = self._mt_upper(k * nt)
+                MX = symm_upper_mm(Mu, X if self.mx64 else X.to(dt)).to(sd)
+                X = X.to(sd)
+                XM = X.T @ torch.cat(mcols, 1)
+                Rc = M0 - XM - XM.T + X.T @ MX
             else:
                 Rc = M0
             gain = float(torch.cholesky_solve(Rc, Lkc).diagonal().sum())
@@ -631,7 +757,11 @@ class GreedyState:
         p, s, rs, nt, sd, dt = self.p, self.s, self.rs, self.nt, self.sd, self.dt
         k, c = len(self.S), int(c)
         n_k = k * nt
+        n_new = n_k + nt
         self._drop_factors()
+        self.P.ensure(n_new)
+        if self.P2 is not None:
+            self.P2.ensure(n_new)
         S_t = torch.as_tensor(self.S, dtype=torch.long, device=self.dev)
         rows = torch.as_tensor(self.S + [c], dtype=torch.long, device=self.dev)
         # raw blocks of the new column (rows S, then c itself) before the sensor is registered
@@ -656,7 +786,7 @@ class GreedyState:
             # P(u_c[i], .), i.e. uh = [T(u_c[i])]_{i in S}
             uh = toeplitz(uc[S_t], nt, nt).reshape(n_k, nt).to(dt) if k else None
             if k:
-                self.Kt.addmm_(uh, uh.T, alpha=-s)
+                rank_update_upper_(self.P.upper(n_k), uh, uh, alpha=-s)
             if self.goal:
                 wqc = (rs * p.aq[:, c] - torch.einsum("mql,m->ql", self.wq, lam)) / lcc
                 Om = self._omega(wqc)
@@ -678,8 +808,8 @@ class GreedyState:
                     # M^{S+c} = M^S + uh z^T + z uh^T,  z_c = -sqrt(s) y_c + (s g_cc / 2) u_c
                     zc = -rs * (u2c[S_t] - rs * torch.einsum("amt,m->at", self.u[S_t], g)) + (0.5 * s * gcc) * uc[S_t]
                     zh = toeplitz(zc, nt, nt).reshape(n_k, nt).to(dt)
-                    self.Mt.addmm_(uh, zh.T)
-                    self.Mt.addmm_(zh, uh.T)
+                    rank_update_upper_(self.P2.upper(n_k), uh, zh)
+                    rank_update_upper_(self.P2.upper(n_k), zh, uh)
                     del zh
                 self.u2 = torch.cat([self.u2, u2c[:, None, :]], 1)
                 G2 = torch.zeros((k + 1, k + 1), dtype=sd, device=self.dev)
@@ -701,9 +831,21 @@ class GreedyState:
                 W2Rt = w2r.permute(0, 2, 1).reshape((k + 1) * nt, k + 1)
                 mraw = mraw + diag_cumsum((URt @ w2r[k] + W2Rt @ ur[k]).view(k + 1, nt, nt))
 
-        self.Kt = self._border(self.Kt, s * raw, unit_diag=True)
+            self._set_border(self.P.upper(n_new), s * raw, unit_diag=True)
+        else:
+            # No velocity: Kt only gains a border, so the factor is bordered in place (fp64 arithmetic)
+            # and Kt itself is not stored:  Y = Lt^-1 (s C_{S,c}),  Lc Lc^T = I + s C_cc - Y^T Y.
+            d = self.eye + (0.5 * s) * (raw[k] + raw[k].T)
+            L = self.P.lower(n_new)
+            if k:
+                Y = solve_lower_(self.P.lower(n_k), (s * raw[:k]).reshape(n_k, nt))
+                d = d - Y.T @ Y
+                L[n_k:, :n_k] = Y.T
+            Lc = torch.linalg.cholesky(d)
+            set_lower_(L, n_k, Lc)
+            self.logdet_kt += float(2.0 * torch.log(Lc.diagonal()).sum())
         if self.stda:
-            self.Mt = self._border(self.Mt, mraw, unit_diag=False)
+            self._set_border(self._mt_upper(n_new), mraw, unit_diag=False)
         if self.goal:
             self.Bt = torch.cat([self.Bt, bnew.to(dt)], 0)
         self.S.append(c)
@@ -713,26 +855,22 @@ class GreedyState:
         if refresh:
             self.refresh()
 
-    def _border(self, A, col, unit_diag):
-        """[[A, col_S], [col_S^T, sym(col_c) (+ I)]] with col (k+1, nt, nt) = blocks (rows S + c, column c)."""
-        nt, n_k = self.nt, A.shape[0]
+    def _set_border(self, U, col, unit_diag):
+        """New last block column of a symmetric matrix kept as an upper triangle: col (k+1, nt, nt) =
+        blocks (rows S + c, column c); the diagonal block is symmetrised (+ I)."""
+        nt = self.nt
+        n_k = U.shape[0] - nt
         k = n_k // nt
-        out = torch.empty((n_k + nt, n_k + nt), dtype=self.dt, device=self.dev)
-        out[:n_k, :n_k] = A
-        del A
         if k:
-            cs = col[:k].reshape(n_k, nt).to(self.dt)
-            out[:n_k, n_k:] = cs
-            out[n_k:, :n_k] = cs.T
+            U[:n_k, n_k:] = col[:k].reshape(n_k, nt)
         d = 0.5 * (col[k] + col[k].T)
         if unit_diag:
             d = d + self.eye
-        out[n_k:, n_k:] = d.to(self.dt)
-        return out
+        set_upper_(U, n_k, d)
 
     def retained_gb(self):
-        tot = 0
-        for name in ("Kt", "Lt", "Bt", "E0", "Mt", "Q", "u", "u2", "wq", "Gt"):
+        tot = self.P.nbytes() + (self.P2.nbytes() if self.P2 is not None else 0)
+        for name in ("Bt", "E0", "u", "u2", "wq", "Gt"):
             x = getattr(self, name, None)
             if torch.is_tensor(x):
                 tot += x.numel() * x.element_size()
@@ -791,9 +929,13 @@ def build_parser():
     ap.add_argument("--restart_from", default=None)
     ap.add_argument("--exclude_file", default=None, help="sensor ids (first column) never selected")
     ap.add_argument("--precision", choices=("single", "double"), default="single")
-    ap.add_argument("--factor_arith", choices=("double", "single"), default="double",
-                    help="single precision only: arithmetic of the Cholesky factorisation of the retained Kt "
-                         "(double: accurate against the noise floor, ~2.5x the factorisation time; single: cuSOLVER spotrf)")
+    ap.add_argument("--stda_arith", choices=("double", "mixed", "single"), default="double",
+                    help="standard A in single precision: arithmetic of the per-candidate solves and of Mt X "
+                         "(double: fp64 accumulation of the fp32-stored factor and Mt; mixed: fp64 solves, fp32 Mt X; "
+                         "single: all fp32 -- not accurate without velocity)")
+    ap.add_argument("--recompute_objective", action="store_true",
+                    help="standard A restart: recompute tr(K^-1 M) of the restart set (2 n^3 work) instead of "
+                         "continuing from the checkpointed value")
     ap.add_argument("--verbose", action="store_true")
     ap.add_argument("--no_mpi", action="store_true", help="run serially without mpi4py")
     ap.add_argument("--device", default=None, help="torch device override (default: one GPU per rank, else cpu)")
@@ -926,7 +1068,7 @@ def main(argv=None):
                 abort(f"a_tensor has {vel['a'].shape[2]} lags, fewer than nt = {prob.nt}")
             prob.set_velocity_tensors(**vel)
             del vel
-        state = GreedyState(prob, obj, args.velocity, dtype, factor64=args.factor_arith == "double")
+        state = GreedyState(prob, obj, args.velocity, dtype, capacity=budget, stda_arith=args.stda_arith)
         prob.Gq = None  # the state keeps its own conditioned copy
     except SystemExit:
         raise
@@ -944,30 +1086,32 @@ def main(argv=None):
               f"{' (Lagrangian pressure)' if args.lagrangian else ''}: {n} candidates, nt={nt}, budget={budget}, "
               f"r_sq={s:g}, {args.precision} precision, {size} rank(s) ---", flush=True)
 
-    if rank == 0 and stda and args.precision == "single":
-        print("Note: standard A in single precision is only reliable while K is well conditioned (paired "
-              "velocity: gains to ~1e-4 at 100 sensors; pressure-only Eulerian 420 s: off by 1-4 %). "
-              "--precision double is the safe choice.", flush=True)
-
     # ---- restart: rebuild the retained state from the sensor list ------------------------------
+    cheap_value = not stda  # tr(K^-1 M) of the restart set costs 2 n^3: only on request
     if S0:
         t0 = time.time()
         for c in S0:
             state.append(c, refresh=False)
         state.refresh()
-        if rank == 0:
-            if vals is None:
-                vals = [state.value] * len(S0)
-            print(f"Rebuilt the retained state for {len(S0)} sensors in {time.time() - t0:.1f}s: objective "
-                  f"{state.value:.10e} (checkpoint {vals[-1]:.10e})", flush=True)
         base = None
         if rank == 0:
-            base = vals[-1]  # continue from the checkpointed value ...
-            if abs(base - state.value) > 1e-3 * max(abs(state.value), 1e-300):
-                # ... unless it belongs to another objective / setup (e.g. a design used as a sensor list)
-                print("Warning: the checkpointed objective does not match the rebuilt state; new values "
-                      "continue from the rebuilt objective.", flush=True)
-                base = state.value
+            dt_rebuild = time.time() - t0
+            if vals is None or cheap_value or args.recompute_objective:
+                value = state.value
+                if vals is None:
+                    vals = [value] * len(S0)
+                print(f"Rebuilt the retained state for {len(S0)} sensors in {dt_rebuild:.1f}s: objective "
+                      f"{value:.10e} (checkpoint {vals[-1]:.10e})", flush=True)
+                base = vals[-1]  # continue from the checkpointed value ...
+                if abs(base - value) > 1e-3 * max(abs(value), 1e-300):
+                    # ... unless it belongs to another objective / setup (e.g. a design used as a sensor list)
+                    print("Warning: the checkpointed objective does not match the rebuilt state; new values "
+                          "continue from the rebuilt objective.", flush=True)
+                    base = value
+            else:
+                base = vals[-1]
+                print(f"Rebuilt the retained state for {len(S0)} sensors in {dt_rebuild:.1f}s; continuing from "
+                      f"the checkpointed objective {base:.10e}", flush=True)
         state.base = bcast(base)
     n_start = len(S0)
     S = list(S0)
@@ -1014,8 +1158,9 @@ def main(argv=None):
             t_upd = time.time() - t1
             if rank == 0:
                 peak = torch.cuda.max_memory_allocated(device) / 1e9 if device.type == "cuda" else 0.0
+                recomputed = state.value if cheap_value else None
                 step = dict(k=len(S), sensor=best_c, objective=best, gain=best - prev,
-                            recomputed=state.value, seconds=round(time.time() - t0, 3),
+                            recomputed=recomputed, seconds=round(time.time() - t0, 3),
                             score_seconds=round(t_score, 3), update_seconds=round(t_upd, 3),
                             gpu_peak_gb=round(peak, 3), retained_gb=round(state.retained_gb(), 3),
                             host_cache_gb=round(prob.host_cache_gb(), 3))
@@ -1023,7 +1168,8 @@ def main(argv=None):
                 msg = f"Iter {len(S)}: Selected {best_c} (Objective: {best:.8e}, Gain: {best - prev:.6e}, " \
                       f"GPU Peak: {peak:.2f}GB"
                 if args.verbose:
-                    msg += f", recomputed {state.value:.8e}, score {t_score:.1f}s, update {t_upd:.1f}s"
+                    msg += (f", recomputed {recomputed:.8e}" if cheap_value else "") + \
+                        f", score {t_score:.1f}s, update {t_upd:.1f}s"
                 print(msg + ")", flush=True)
                 print("PROGRESS %d/%d" % (len(S), budget), flush=True)
     except KeyboardInterrupt:
@@ -1044,7 +1190,7 @@ def main(argv=None):
         print(f"Saved {len(S)} sensors to {args.checkpoint_file}")
         timing = {"selection_seconds": round(sel_s, 2), "n_start": int(n_start), "n_end": len(S),
                   "n_new": len(S) - n_start, "objective": obj, "velocity": args.velocity, "nt": nt,
-                  "ranks": size, "precision": args.precision, "factor_arith": args.factor_arith, "steps": steps}
+                  "ranks": size, "precision": args.precision, "stda_arith": args.stda_arith if stda else None, "steps": steps}
         with open(args.checkpoint_file + ".timing.json", "w") as f:
             json.dump(timing, f, indent=1)
         print(f"SELECTION_SECONDS={sel_s:.2f} N_NEW={len(S) - n_start}", flush=True)
