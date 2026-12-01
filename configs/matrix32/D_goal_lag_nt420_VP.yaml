@@ -5,5 +5,5 @@ pressure: lagrangian
 obs_window_steps: null
 velocity:
   paired: true
-budget: 100
+budget: 175
 r_sq: 1.0e4

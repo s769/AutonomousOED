@@ -9,7 +9,7 @@ and, per knob, the statistics over the 16 pairs of configs that differ in that k
 
 Writes one JSON (designs, coordinates, pair matrices, knob effects) used by the report page.
 """
-import argparse, itertools, json, os
+import argparse, glob, itertools, json, os
 import numpy as np
 import lagr_common as lc
 
@@ -50,7 +50,13 @@ def pair(a, b, k):
             "dist_km": 0.5 * (d.min(axis=1).mean() + d.min(axis=0).mean())}
 
 
-out = {"configs": configs, "coords_lonlat": xy.tolist(), "sizes": args.sizes, "pairs": {}, "knobs": {}}
+baselines = {}
+for f in sorted(glob.glob(f"{args.designs_dir}/uniform*.txt")):
+    name = os.path.basename(f)[:-4]
+    if name != "PROVENANCE" and name not in {c["name"] for c in configs}:
+        baselines[name] = np.loadtxt(f, usecols=0, ndmin=1).astype(int).tolist()
+
+out = {"configs": configs, "baselines": baselines, "coords_lonlat": xy.tolist(), "sizes": args.sizes, "pairs": {}, "knobs": {}}
 n = len(configs)
 for k in args.sizes:
     J = [[None] * n for _ in range(n)]
@@ -94,7 +100,6 @@ for k in args.sizes:
 
 # cross-evaluation: value[setup tag][objective][design][k], and the same relative to the design that
 # was selected for exactly that setup and objective ("own" design): efficiency = value / own value.
-import glob
 out["xeval"], out["efficiency"] = {}, {}
 for f in sorted(glob.glob(f"{args.xeval_dir}/xeval_*.json")):
     z = json.load(open(f))

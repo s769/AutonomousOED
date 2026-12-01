@@ -10,7 +10,7 @@ longer need a smaller budget.
 import itertools, os
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-BUDGET = 100
+BUDGET = 175
 
 for crit, goal, press, nt, paired in itertools.product("DA", (False, True), ("eulerian", "lagrangian"), (420, 256), (False, True)):
     name = f"{crit}_{'goal' if goal else 'std'}_{press[:3]}_nt{nt}_{'VP' if paired else 'noV'}"

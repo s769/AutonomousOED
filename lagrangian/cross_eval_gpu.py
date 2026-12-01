@@ -10,9 +10,11 @@ combinations with index % ntasks == its rank.
     srun -n 16 --gpus-per-task=1 python cross_eval_gpu.py --out-dir <dir> [--ks 25 50 100 175]
 
 Output: <out-dir>/xeval_<tag>_<objective>.json = {tag, objective, ks, values: {design: {k: value}}}.
+With --shard designs the work is dealt out per design instead (use it when few combinations are left);
+run the script once more with --merge afterwards.
 Derived fractions are added where they have a prior reference: goal A -> qvar = 1 - s f / tr(Gamma_q).
 """
-import argparse, json, os, re, sys, time
+import argparse, glob, json, os, re, sys, time
 import numpy as np
 import torch
 import h5py
@@ -33,6 +35,11 @@ ap.add_argument("--tags", nargs="*", default=TAGS)
 ap.add_argument("--objectives", nargs="*", default=OBJS)
 ap.add_argument("--r-sq", type=float, default=1e4)
 ap.add_argument("--redo", action="store_true")
+ap.add_argument("--shard", choices=("combos", "designs"), default="combos",
+                help="combos: a task takes whole (tag, objective) combinations; designs: the (combination, design) "
+                     "pairs are dealt round-robin and each task writes xeval_<tag>_<objective>.part<rank>.json")
+ap.add_argument("--only", nargs="*", help="evaluate only these designs")
+ap.add_argument("--merge", action="store_true", help="fold the .part files into the main files and exit")
 args = ap.parse_args()
 rank = int(os.environ.get("SLURM_PROCID", 0))
 ntasks = int(os.environ.get("SLURM_NTASKS", 1))
@@ -41,6 +48,22 @@ ngpu = torch.cuda.device_count() if torch.cuda.is_available() else 0
 dev = torch.device(f"cuda:{int(os.environ.get('SLURM_LOCALID', 0)) % ngpu}" if ngpu else "cpu")
 torch.set_grad_enabled(False)
 os.makedirs(args.out_dir, exist_ok=True)
+
+
+def parts(tag, obj):
+    return sorted(glob.glob(f"{args.out_dir}/xeval_{tag}_{obj}.part*.json"))
+
+
+def load(tag, obj):
+    """Main file plus any part files of a --shard designs run."""
+    res = {"tag": tag, "objective": obj, "ks": args.ks, "r_sq": args.r_sq, "values": {}}
+    main = f"{args.out_dir}/xeval_{tag}_{obj}.json"
+    for f in ([main] if os.path.exists(main) else []) + parts(tag, obj):
+        for name, d in json.load(open(f))["values"].items():
+            res["values"].setdefault(name, {}).update(d)
+    res["ks"] = sorted({int(k) for d in res["values"].values() for k in d} | set(args.ks))
+    return res
+
 s = args.r_sq
 t00 = time.time()
 
@@ -55,6 +78,16 @@ for o in OBJS:
         f = f"{args.designs_dir}/{o}_{t}.txt"
         if os.path.exists(f):
             designs[f"{o}_{t}"] = np.loadtxt(f, usecols=0, ndmin=1).astype(int).tolist()
+# baselines: uniform*.txt in the designs directory (e.g. uniform175); their order carries no
+# meaning, so they are evaluated at their full size only
+baselines = set()
+for f in sorted(glob.glob(f"{args.designs_dir}/uniform*.txt")):
+    name = os.path.basename(f)[:-4]
+    if name not in designs and name != "PROVENANCE":
+        designs[name] = np.loadtxt(f, usecols=0, ndmin=1).astype(int).tolist()
+        baselines.add(name)
+if args.only:
+    designs = {n: S for n, S in designs.items() if n in args.only}
 with h5py.File(FILES + "/Kq_prior_4.h5", "r") as h:
     gq = h["mat"][:]
 nqt = int(round(np.sqrt(gq.size)))
@@ -71,14 +104,33 @@ def files(tag):
     return k, b, f"{OUT}/M_{base}_2d.h5", (not eul), paired
 
 
+def finish(res):
+    if res["objective"] == "aqoi":
+        res["qvar"] = {n: {k: 1.0 - s * v / tr_gq for k, v in d.items()} for n, d in res["values"].items()}
+    return res
+
+
 combos = [(t, o) for t in args.tags for o in args.objectives]
+if args.merge:
+    for tag, obj in combos:
+        if parts(tag, obj):
+            json.dump(finish(load(tag, obj)), open(f"{args.out_dir}/xeval_{tag}_{obj}.json", "w"))
+            for f in parts(tag, obj):
+                os.remove(f)
+            print("merged", tag, obj)
+    sys.exit(0)
+by_design = args.shard == "designs"
 for ci, (tag, obj) in enumerate(combos):
-    if ci % ntasks != rank:
+    if not by_design and ci % ntasks != rank:
         continue
-    out = f"{args.out_dir}/xeval_{tag}_{obj}.json"
+    out = f"{args.out_dir}/xeval_{tag}_{obj}" + (f".part{rank}.json" if by_design else ".json")
     res = {"tag": tag, "objective": obj, "ks": args.ks, "r_sq": s, "values": {}}
-    if os.path.exists(out) and not args.redo:
-        res = json.load(open(out))
+    known = {}
+    if not args.redo:
+        prev = load(tag, obj)
+        known = prev["values"]
+        if not by_design:  # a part file holds only what its task computes itself
+            res = prev
     kf, bf, mf, lag, paired = files(tag)
     goal, stda = obj in ("qoi", "aqoi"), obj == "aoptimal"
     dtype = torch.float32  # fp32 storage; select_velocity does the sensitive arithmetic in fp64
@@ -101,15 +153,22 @@ for ci, (tag, obj) in enumerate(combos):
         return prob
 
     log(f"{tag} {obj}: {len(designs)} designs on {dev}")
-    for name, S in designs.items():
+    for di, (name, S) in enumerate(designs.items()):
+        if by_design and (ci * len(designs) + di) % ntasks != rank:
+            continue
         done = res["values"].get(name, {})
-        todo = [k for k in sorted(args.ks) if k <= len(S) and str(k) not in done]
+        todo = [k for k in sorted(args.ks) if k <= len(S) and str(k) not in done and str(k) not in known.get(name, {})]
+        if name in baselines:
+            todo = [k for k in todo if k == len(S)]
         if not todo:
             continue
         prob = state = None
         try:
             prob = make_problem()
-            state = sv.GreedyState(prob, obj, "paired" if paired else "none", dtype)
+            # exact capacity (growth by doubling would overshoot to 256 sensors); paired standard A keeps
+            # Kt in host memory, as the selection does
+            state = sv.GreedyState(prob, obj, "paired" if paired else "none", dtype, capacity=max(todo),
+                                   kt_host=stda and paired)
             pos = 0
             for k in todo:
                 for c in S[pos:k]:
@@ -129,7 +188,6 @@ for ci, (tag, obj) in enumerate(combos):
                 prob.close()
             prob = None
             torch.cuda.empty_cache()
-    if obj == "aqoi":
-        res["qvar"] = {n: {k: 1.0 - s * v / tr_gq for k, v in d.items()} for n, d in res["values"].items()}
-    json.dump(res, open(out, "w"))
+    if res["values"] or not by_design:
+        json.dump(finish(res), open(out, "w"))
 log("done")

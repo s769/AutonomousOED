@@ -47,7 +47,10 @@ driver evaluates with `--no-w`.
 
 `python configs/make_matrix32.py` writes the 32 configs in `matrix32/`: criterion (A, D) x goal-oriented
 (yes, no) x pressure (Eulerian, Lagrangian) x observation window (420 s, 256 s) x velocity (none, paired),
-all with budget 100 (paired velocity no longer needs a smaller budget: its factors are pressure-sized).
+all with budget 175 (paired velocity no longer needs a smaller budget: its factors are pressure-sized).
 File names read `<A|D>_<goal|std>_<eul|lag>_nt<420|256>_<noV|VP>.yaml`; the designs land in
 `<paths.out>/designs/<objective>_<tag>.txt`. `lagrangian/compare_designs.py` compares the resulting sensor
-sets and `lagrangian/cross_eval.py` evaluates every design under every observation setup.
+sets and `lagrangian/cross_eval_gpu.py` evaluates every design under every observation setup and objective
+(one process per GPU; `--shard designs` deals single designs to the GPUs, then `--merge`). Files named
+`uniform*.txt` in the designs directory are evaluated as baselines at their full size. `lagrangian/make_report.py`
+turns the comparison into an HTML page.
