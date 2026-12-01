@@ -17,6 +17,9 @@ A single YAML/JSON config says what experiment to run:
                                                   blocks: 2*nt-row candidate blocks in *_VP files
                                                   with select_sensors.py -- 4x the memory, kept as
                                                   a validation reference)
+      kt_host:             auto | true | false   (paired schur runs: keep Kt in host memory; auto
+                                                  turns it on for standard A when that makes the
+                                                  run fit a smaller GPU class)
       channels:            0 | N | [positions]   (a FIXED set of velocity channels at sensor sites;
                                                   N = first N of order_file; positions index the
                                                   175-sensor list)
@@ -69,15 +72,16 @@ DEFAULTS = {
     "goal_oriented": False,
     "pressure": "eulerian",
     "obs_window_steps": None,
-    "velocity": {"paired": False, "paired_method": "schur", "channels": 0, "order_file": None,
+    "velocity": {"paired": False, "paired_method": "schur", "kt_host": "auto", "channels": 0, "order_file": None,
                  "condition_selection": True},
     "budget": 175,
     "r_sq": 1.0e4,
     "precision": "single",
-    # Standard A (tr K^-1 M) is run in double precision: M has a huge dynamic range and K = I + s C a
-    # condition number up to ~1e8 (Eulerian pressure), and single precision got the gains of
-    # pressure-only standard A wrong by 1-4 % at 100 sensors (420 s).  Costs ~15 % time, 2x GPU memory.
-    "precision_standard_a": "double",
+    # Standard A (tr K^-1 M): single-precision storage with fp64 arithmetic in the per-candidate solves
+    # (select_velocity.py --stda_arith double, its default) reproduces the double-precision gains to
+    # 1e-5 at 100 sensors, 420 s, Eulerian and Lagrangian, with and without velocity; "double" stores
+    # everything in fp64 (2x the GPU memory).
+    "precision_standard_a": "single",
     "evaluate": {"uniform_baseline": True},
     "paths": {
         "files": FILES,
@@ -256,22 +260,37 @@ def resolve(user_cfg, exists=os.path.exists):
     elif objective == "aqoi":
         select += ["--h5_store_B", B]
 
-    # GPU memory per rank, from the retained square matrices of (budget*block)^2 entries.
+    # GPU memory per rank (GB, decimal).
     #   select_sensors.py: one factor; the row-factor objectives peak near 5 GB + 2.5x the factor.
-    #   select_velocity.py: Kt and Lt (plus Mt and Q for standard A), Bt and E0 (budget*block x 8820)
-    #   for the goal objectives, plus lag tensors, Gamma_q factors and scoring scratch.  Measured
-    #   (16 ranks, fp32): paired D 19.3 GB at 175 x 256, 18.3 GB at 102 x 420, 48.8 GB at 175 x 420;
-    #   paired goal D 23.0 GB at 175 x 256, 21.9 GB at 102 x 420, 53.0 GB at 175 x 420; paired
-    #   standard A 33.7 GB (fp32) and 63.4 GB (fp64) at 102 x 420.
+    #   select_velocity.py: one packed (n, n+1) array for Lt and Kt (n = budget*block), a second one for
+    #   Mt in standard A with paired velocity (not with kt_host: Kt is then in host memory), Bt and E0
+    #   (n x 8820) for the goal objectives, and scratch that grows with n.  Measured on 40 GB A100s
+    #   (16 ranks, fp32): 175 x 420: D 27.2, goal D 32.0, pressure-only standard A 25.1; 152 x 420
+    #   paired standard A 40.2; 175 x 256: D 11.3, goal D 14.9, standard A 9.9 / 20.6 (none / paired).
     bytes_ = 4 if precision == "single" else 8
-    factor_gb = (int(cfg["budget"]) * block) ** 2 * bytes_ / 1e9
+    n_rows = int(cfg["budget"]) * block
+    factor_gb = n_rows ** 2 * bytes_ / 1e9
+    kt_host = vc["kt_host"]
+    if kt_host not in ("auto", True, False):
+        raise ConfigError("velocity.kt_host must be auto, true or false")
     if use_sv:
-        rows_gb = int(cfg["budget"]) * block * 8820 * bytes_ / 1e9
-        peak_gb = {"doptimal": 5.5 + 2 * factor_gb, "qoi": 6 + 2 * factor_gb + 2 * rows_gb,
-                   "aqoi": 6 + 2 * factor_gb + 2 * rows_gb, "aoptimal": 7 + 4 * factor_gb}[objective]
+        scratch_gb = (1.0 + 6.5e-5 * n_rows) * bytes_ / 4
+        rows_gb = n_rows * 8820 * bytes_ / 1e9
+        fits = lambda gb: "gpu" if gb <= 38 else "gpu&hbm80g"  # a 40 GB A100 holds 42.9 GB (decimal)
+        if objective == "aoptimal" and paired:
+            two, one = 2 * factor_gb + scratch_gb + 2.5, factor_gb + scratch_gb + 2.5
+            if kt_host == "auto":  # host Kt only when it buys a smaller GPU class (or is needed to fit)
+                kt_host = fits(one) != fits(two) or two > 76
+            peak_gb = one if kt_host else two
+        else:
+            kt_host = bool(kt_host is True and paired)
+            peak_gb = factor_gb + scratch_gb + ((2 * rows_gb + 1.5) if need_b else 0.0)
+        select += ["--kt_host"] if kt_host else []
+        constraint = S["constraint"] or fits(peak_gb)
     else:
+        kt_host = False
         peak_gb = 5 + 2.5 * factor_gb if objective != "doptimal" else 1 + 1.05 * factor_gb
-    constraint = S["constraint"] or ("gpu&hbm80g" if peak_gb > 36 else "gpu")
+        constraint = S["constraint"] or ("gpu&hbm80g" if peak_gb > 36 else "gpu")
 
     # --- evaluation ----------------------------------------------------------------------
     ev = ["python", "eval_design.py", "--scale", repr(float(cfg["r_sq"])), "--workers", "32",
@@ -290,7 +309,8 @@ def resolve(user_cfg, exists=os.path.exists):
         "velocity_channels": vel, "selection_conditioned_on_velocity": conditioned,
         "native_eulerian_inputs": native, "input_tag": in_tag, "K": K, "B": B, "A_inv": Ainv,
         "M": M if objective == "aoptimal" else None, "selector": select[0],
-        "block_rows": block, "budget": int(cfg["budget"]), "precision": precision, "design": design,
+        "block_rows": block, "budget": int(cfg["budget"]), "precision": precision, "kt_host": kt_host,
+        "design": design,
         "eval_json": f"{out}/eval_{name}.json", "out": out,
         "gpu_factor_gb": round(factor_gb, 1), "gpu_peak_gb_estimate": round(peak_gb, 1),
         "constraint": constraint, "notes": notes,

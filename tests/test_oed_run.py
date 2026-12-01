@@ -83,10 +83,17 @@ def test_paired_velocity_schur_is_default(tmp_path):
     p = plan(tmp_path, criterion="A", goal_oriented=True, pressure="eulerian", velocity={"paired": True}, budget=100)
     sel = p["commands"]["select"]
     assert sel[sel.index("--h5_store_B") + 1].endswith("GFqs_prior_4_2d.h5") and "--gamma_q" not in sel
-    # pressure-sized factors: 100 paired sensors at 420 s fit a 40 GB GPU, 175 goal-oriented do not
-    assert p["constraint"] == "gpu"
-    assert plan(tmp_path, criterion="D", goal_oriented=True, velocity={"paired": True}, budget=175)["constraint"] \
+    # one packed (k nt)^2 array for Kt and Lt: 175 paired sensors at 420 s fit a 40 GB GPU (measured
+    # 27 GB for D, 32 GB goal-oriented); 250 do not
+    assert p["constraint"] == "gpu" and "--kt_host" not in sel
+    q = plan(tmp_path, criterion="D", goal_oriented=True, velocity={"paired": True}, budget=175)
+    assert q["constraint"] == "gpu" and 30 < q["gpu_peak_gb_estimate"] < 38
+    assert plan(tmp_path, criterion="D", goal_oriented=True, velocity={"paired": True}, budget=250)["constraint"] \
         == "gpu&hbm80g"
+    q = plan(tmp_path, criterion="D", goal_oriented=False, velocity={"paired": True, "kt_host": True})
+    assert "--kt_host" in q["commands"]["select"] and q["kt_host"]
+    with pytest.raises(R.ConfigError):
+        plan(tmp_path, velocity={"paired": True, "kt_host": "maybe"})
     with pytest.raises(R.ConfigError):
         plan(tmp_path, velocity={"paired": True, "channels": 2})
     with pytest.raises(R.ConfigError):
@@ -120,15 +127,21 @@ def test_standard_a_is_exact(tmp_path):
     sel = p["commands"]["select"]
     assert sel[0] == "select_velocity.py" and sel[sel.index("--velocity") + 1] == "none"
     assert sel[sel.index("--h5_store_M") + 1] == p["M"] and "--h5_store_G" not in sel
-    # standard A runs in double precision by default (the other objectives stay single)
-    assert sel[sel.index("--precision") + 1] == "double" == p["precision"]
-    assert p["constraint"] == "gpu&hbm80g"  # 175 x 420: four double-precision (k nt)^2 matrices
-    q = plan(tmp_path, existing=("M_eul_nt420_2d.h5",), criterion="A", goal_oriented=False, budget=100,
-             obs_window_steps=256, pressure="lagrangian")
-    assert q["constraint"] == "gpu" and q["gpu_peak_gb_estimate"] < 36
-    q = plan(tmp_path, criterion="A", goal_oriented=False, precision_standard_a="single")
-    assert q["commands"]["select"][q["commands"]["select"].index("--precision") + 1] == "single"
-    assert plan(tmp_path, criterion="D", goal_oriented=True)["precision"] == "single"
+    # standard A keeps single-precision storage (fp64 arithmetic inside select_velocity.py); pressure
+    # only it is one packed array: 175 x 420 fits a 40 GB GPU
+    assert sel[sel.index("--precision") + 1] == "single" == p["precision"]
+    assert p["constraint"] == "gpu" and not p["kt_host"]
+    q = plan(tmp_path, criterion="A", goal_oriented=False, precision_standard_a="double")
+    assert q["commands"]["select"][q["commands"]["select"].index("--precision") + 1] == "double"
+    assert q["constraint"] == "gpu&hbm80g"
+    # paired standard A has a second array for Mt: Kt moves to host memory when that keeps 40 GB GPUs
+    pv = dict(existing=("M_eul_nt420_2d.h5",), criterion="A", goal_oriented=False, velocity={"paired": True})
+    q = plan(tmp_path, budget=100, **pv)
+    assert q["constraint"] == "gpu" and not q["kt_host"] and "--kt_host" not in q["commands"]["select"]
+    q = plan(tmp_path, budget=175, **pv)
+    assert q["constraint"] == "gpu" and q["kt_host"] and "--kt_host" in q["commands"]["select"]
+    q = plan(tmp_path, budget=175, **{**pv, "velocity": {"paired": True, "kt_host": False}})
+    assert q["constraint"] == "gpu&hbm80g" and 45 < q["gpu_peak_gb_estimate"] < 60
     assert "--no-w" in p["commands"]["evaluate"] and "--n-control" not in p["commands"]["evaluate"]
     # the primary file is built by build_gram.py, not by the driver
     p = plan(tmp_path, criterion="A", goal_oriented=False)

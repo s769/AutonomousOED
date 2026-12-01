@@ -301,19 +301,129 @@ def test_read_chunked_matches_plain_slicing(tmp_path):
         assert sv.read_chunked(h["c"], 0, 4, 0, 5, np.float32).dtype == np.float32
 
 
-def test_cholesky_fp64_arith():
-    """Blocked factorisation with fp64 arithmetic on fp32 storage: equals the fp64 factor to rounding."""
+def _packed(n, seed):
+    """A PackedStore holding a random lower-triangular L and the upper triangle of a symmetric M, plus the
+    dense fp64 references (the other triangle of each view is the neighbour's data, i.e. junk)."""
+    rng = np.random.default_rng(seed)
+    L = np.tril(rng.standard_normal((n, n))) + 4.0 * np.eye(n)
+    M = rng.standard_normal((n, n))
+    M = M + M.T
+    P = sv.PackedStore(n, torch.float32, "cpu")
+    P.lower(n).copy_(torch.as_tensor(L, dtype=torch.float32))
+    sv.set_upper_(P.upper(n), 0, torch.as_tensor(M))
+    return P, L.astype(np.float32).astype(np.float64), M.astype(np.float32).astype(np.float64)
+
+
+def test_packed_store_triangle_kernels():
+    n = 37
+    P, L, M = _packed(n, 7)
+    Lv, Uv = P.lower(n), P.upper(n)
+    assert np.array_equal(np.tril(Lv.numpy()), L) and np.array_equal(np.triu(Uv.numpy()), np.triu(M))
+    rng = np.random.default_rng(8)
+    B = rng.standard_normal((n, 5))
+    for nb in (4, 16, 64):
+        x = sv.solve_lower_(Lv, torch.as_tensor(B).clone(), nb=nb).numpy()  # fp64 arithmetic on fp32 storage
+        assert np.allclose(L @ x, B, rtol=1e-12, atol=1e-12)
+        x = sv.solve_lower_t_(Lv, torch.as_tensor(B).clone(), nb=nb).numpy()
+        assert np.allclose(L.T @ x, B, rtol=1e-12, atol=1e-12)
+        assert np.allclose(sv.symm_upper_mm(Uv, torch.as_tensor(B), nb=nb).numpy(), M @ B, rtol=1e-12, atol=1e-12)
+        x32 = sv.solve_lower_(Lv, torch.as_tensor(B, dtype=torch.float32), nb=nb)  # fp32 arithmetic
+        assert x32.dtype == torch.float32 and np.allclose(L @ x32.numpy(), B, rtol=1e-3, atol=1e-3)
+    # rank update of the upper triangle leaves the factor (the other triangle) untouched
+    a, b = rng.standard_normal((n, 3)).astype(np.float32), rng.standard_normal((n, 3)).astype(np.float32)
+    sv.rank_update_upper_(Uv, torch.as_tensor(a), torch.as_tensor(b), alpha=-0.5, nb=8)
+    ref = M - 0.5 * a.astype(np.float64) @ b.astype(np.float64).T
+    assert np.allclose(np.triu(Uv.numpy()), np.triu(ref), rtol=1e-5, atol=1e-5)
+    assert np.array_equal(np.tril(Lv.numpy()), L)
+    # growing keeps both triangles
+    before_l, before_u = np.tril(Lv.numpy()).copy(), np.triu(Uv.numpy()).copy()
+    P.ensure(n + 5)
+    assert P.cap >= n + 5 and np.array_equal(np.tril(P.lower(n).numpy()), before_l)
+    assert np.array_equal(np.triu(P.upper(n).numpy()), before_u)
+
+
+def test_cholesky_packed_in_one_store():
+    """Kt in the upper slot, its factor written to the lower slot of the same array, fp64 arithmetic."""
     rng = np.random.default_rng(5)
-    x = rng.standard_normal((70, 90))
-    K64 = np.eye(70) + 1e4 * x @ np.diag(np.logspace(-6, 0, 90)) @ x.T
+    n = 70
+    x = rng.standard_normal((n, 90))
+    K64 = np.eye(n) + 1e4 * x @ np.diag(np.logspace(-6, 0, 90)) @ x.T
     K32 = torch.as_tensor(K64, dtype=torch.float32)
     ref = torch.linalg.cholesky(K32.double())
     for nb, cb in ((16, 8), (16, 64), (100, 100)):
-        L, logdet = sv.cholesky_fp64_arith(K32, nb=nb, cb=cb)
-        assert L.dtype == torch.float32 and float(L.triu(1).abs().max()) == 0.0
-        assert float((L.double() - ref).abs().max() / ref.abs().max()) < 2e-5  # stored columns are fp32
-        assert float((L.double() @ L.double().T - K32.double()).norm() / K32.double().norm()) < 1e-7
+        P = sv.PackedStore(n, torch.float32, "cpu")
+        sv.set_upper_(P.upper(n), 0, K32)
+        logdet = sv.cholesky_packed_(P.upper(n), P.lower(n), nb=nb, cb=cb)
+        L = torch.tril(P.lower(n)).double()
+        assert torch.equal(torch.triu(P.upper(n)), torch.triu(K32))  # Kt is still there
+        assert float((L - ref).abs().max() / ref.abs().max()) < 2e-5  # stored columns are fp32
+        assert float((L @ L.T - K32.double()).norm() / K32.double().norm()) < 1e-7
         assert abs(logdet - float(torch.linalg.slogdet(K32.double())[1])) < 1e-4
-    upper_junk = K32.clone()
-    upper_junk[0, -1] = 123.0  # only the lower triangle is read
-    assert torch.equal(sv.cholesky_fp64_arith(upper_junk, nb=16)[0], sv.cholesky_fp64_arith(K32, nb=16)[0])
+
+
+@pytest.mark.parametrize("velocity", VELOCITY)
+@pytest.mark.parametrize("objective", OBJECTIVES)
+def test_capacity_growth_and_fixed_capacity_agree(synth, velocity, objective):
+    """The retained store allocated for the budget and one that has to grow give the same greedy."""
+    sy = synth["lag_trunc"]
+    a = sv.greedy(sv.GreedyState(sy.problem(), objective, velocity, torch.float64, capacity=6), 6)
+    b = sv.greedy(sv.GreedyState(sy.problem(), objective, velocity, torch.float64, capacity=1), 6)
+    assert a[0] == b[0] and max(rel(x, y) for x, y in zip(a[1], b[1])) < 1e-12
+
+
+@pytest.mark.parametrize("velocity", VELOCITY)
+@pytest.mark.parametrize("arith", ("double", "mixed", "single"))
+def test_standard_a_single_precision_storage(synth, velocity, arith):
+    """fp32 retained matrices: fp64-accumulated solves (and Mt X) keep the standard A greedy on track."""
+    sy = synth["lag_trunc"]
+    st = sv.GreedyState(sy.problem(np.float32), "aoptimal", velocity, torch.float32, stda_arith=arith)
+    S, vals = sv.greedy(st, 4)
+    S_ref, vals_ref = sy.brute_greedy("aoptimal", velocity, 4)
+    assert S == S_ref and max(rel(v, r) for v, r in zip(vals, vals_ref)) < 2e-4
+    assert rel(st.value, vals_ref[-1]) < 2e-4  # tr(K^-1 M) recomputed from the packed state
+
+
+@pytest.mark.parametrize("objective", OBJECTIVES)
+def test_kt_in_host_memory(synth, objective):
+    """Paired velocity with Kt streamed from host memory: same greedy, also after a rebuild and with growth."""
+    sy = synth["lag_trunc"]
+    ref = sv.greedy(sv.GreedyState(sy.problem(), objective, "paired", torch.float64, capacity=6), 6)
+    st = sv.GreedyState(sy.problem(), objective, "paired", torch.float64, capacity=2, kt_host=True)
+    assert st.P2 is None and st.Kh is not None
+    for c in ref[0][:3]:
+        st.append(c, refresh=False)
+    st.refresh()
+    assert rel(st.value, ref[1][2]) < 1e-10
+    S, vals = sv.greedy(st, 6)
+    assert S == ref[0] and max(rel(v, r) for v, r in zip(vals, ref[1][3:])) < 1e-10
+    st32 = sv.GreedyState(sy.problem(np.float32), objective, "paired", torch.float32, kt_host=True)
+    assert sv.greedy(st32, 4)[0] == ref[0][:4]
+
+
+def test_host_upper_queued_updates():
+    """Queued rank updates of growing leading blocks, applied by flush() or while the panels are read."""
+    rng = np.random.default_rng(11)
+    n = 23
+    K = rng.standard_normal((n, n))
+    K = K + K.T
+    ups = [(rng.standard_normal((m, 2)).astype(np.float32), rng.standard_normal((m, 2)).astype(np.float32), -0.3)
+           for m in (7, 15, 23)]
+    ref = K.astype(np.float32).astype(np.float64)
+    for a, b, al in ups:
+        m = a.shape[0]
+        ref[:m, :m] += al * a.astype(np.float64) @ b.astype(np.float64).T
+    for limit in (0, 1 << 40):  # flush on every call / only when read
+        H = sv.HostUpper(n, torch.float32, torch.device("cpu"))
+        H.A.copy_(torch.as_tensor(K, dtype=torch.float32))
+        for a, b, al in ups:
+            H.rank_update(torch.as_tensor(a), torch.as_tensor(b), al, limit=limit)
+        assert (len(H.pending) == 0) == (limit == 0)
+        rows, done = H.read_all(n)
+        got = np.zeros((n, n))
+        for p0 in range(0, n, 5):
+            p1 = min(n, p0 + 5)
+            got[p0:p1, p0:] = rows(p0, p1).numpy()
+        done()
+        assert not H.pending
+        assert np.allclose(np.triu(got), np.triu(ref), rtol=1e-5, atol=1e-5)
+        assert np.allclose(np.triu(H.A.numpy()), np.triu(ref), rtol=1e-5, atol=1e-5)  # written back
