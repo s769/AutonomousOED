@@ -36,7 +36,9 @@ ap.add_argument("--redo", action="store_true")
 args = ap.parse_args()
 rank = int(os.environ.get("SLURM_PROCID", 0))
 ntasks = int(os.environ.get("SLURM_NTASKS", 1))
-dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+# one GPU per task: with --gpu-bind=none every task sees all GPUs of its node
+ngpu = torch.cuda.device_count() if torch.cuda.is_available() else 0
+dev = torch.device(f"cuda:{int(os.environ.get('SLURM_LOCALID', 0)) % ngpu}" if ngpu else "cpu")
 torch.set_grad_enabled(False)
 os.makedirs(args.out_dir, exist_ok=True)
 s = args.r_sq
@@ -98,7 +100,7 @@ for ci, (tag, obj) in enumerate(combos):
             prob.set_velocity_tensors(**vel)
         return prob
 
-    log(f"{tag} {obj}: {len(designs)} designs")
+    log(f"{tag} {obj}: {len(designs)} designs on {dev}")
     for name, S in designs.items():
         done = res["values"].get(name, {})
         todo = [k for k in sorted(args.ks) if k <= len(S) and str(k) not in done]
