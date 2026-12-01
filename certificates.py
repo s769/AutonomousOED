@@ -29,7 +29,11 @@ from __future__ import annotations
 import math
 
 import numpy as np
-import torch
+
+try:  # the scalar bounds and diagnostics work without torch (summaries on a login node)
+    import torch
+except ImportError:  # pragma: no cover
+    torch = None
 
 
 # ------------------------------------------------------------------------------------------------
@@ -389,9 +393,10 @@ class QoiOracle:
         return dict(best_bound=best, w=w, history=hist)
 
 
-def oracle_from_B(B, Gq, s, device="cpu", dtype=torch.float64):
+def oracle_from_B(B, Gq, s, device="cpu", dtype=None):
     """Build QoiOracle from per-sensor QoI cross-covariances B: (n, r, nqt) (noise-free, per unit s) and
     the QoI prior covariance Gq (nqt, nqt)."""
+    dtype = torch.float64 if dtype is None else dtype
     Gq = torch.as_tensor(np.asarray(Gq), dtype=dtype, device=device)
     Lq = torch.linalg.cholesky(0.5 * (Gq + Gq.T))
     Bt = torch.as_tensor(np.asarray(B), dtype=dtype, device=device)

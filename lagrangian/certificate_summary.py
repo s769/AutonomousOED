@@ -15,8 +15,13 @@ processing (qoi <= D bound of the setup).  Heuristic: f(S) + top-k marginals for
 import argparse
 import csv
 import json
-import math
 import os
+import sys
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import certificates as cert  # noqa: E402
 
 OBJS = ["doptimal", "qoi", "aqoi", "aoptimal"]
 TAGS = [f"{p}_nt{nt}{v}" for p in ("eul", "lag") for nt in (420, 256) for v in ("", "_VP")]
@@ -27,6 +32,8 @@ def main():
     ap.add_argument("--cert-dir", required=True)
     ap.add_argument("--compare", required=True, help="matrix32_compare.json (xeval[tag][objective][design][k])")
     ap.add_argument("--budget", type=int, default=175)
+    ap.add_argument("--viol-rtol", type=float, default=1e-4,
+                    help="relative increase of a gain counted as a diminishing-returns violation (fp32 noise ~1e-6)")
     args = ap.parse_args()
     xeval = json.load(open(args.compare))["xeval"]
     kk = str(args.budget)
@@ -75,6 +82,10 @@ def main():
                 ud = best_marg("doptimal", t)
                 if ud is not None:
                     bounds["data_processing_D"] = ud
+            viol = None
+            npz = f"{args.cert_dir}/runs/{o}_{t}.npz"
+            if os.path.exists(npz):
+                viol = cert.submodularity_violations(np.load(npz)["gains"], rtol=args.viol_rtol)
             heur = r["U_marg_best"] if (r is not None and o != "doptimal") else None
             best_name, best = (min(bounds.items(), key=lambda kv: kv[1]) if bounds else (None, None))
             fu = xeval.get(t, {}).get(o, {}).get("uniform175", {}).get(kk)
@@ -90,9 +101,8 @@ def main():
                        heuristic_ratio=(f / heur) if (heur and f is not None) else None,
                        flag="rigorous" if best is not None else "none",
                        marg_bound_status="rigorous (submodular)" if o == "doptimal" else "heuristic (not submodular)",
-                       submodularity_violations=(f"{r['violations']['violations']}/{r['violations']['pairs']}"
-                                                 if r is not None else None),
-                       max_violation_ratio=(r["violations"]["max_ratio"] if r is not None else None))
+                       submodularity_violations=(f"{viol['violations']}/{viol['pairs']}" if viol else None),
+                       max_violation_ratio=(viol["max_ratio"] if viol else None))
             out.append(row)
     path = f"{args.cert_dir}/certificates.csv"
     with open(path, "w", newline="") as fh:
