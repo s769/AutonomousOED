@@ -345,7 +345,8 @@ holds 42.9 GB, an 80 GB one 85.9 GB; 600 candidates; **bold** = run at that size
 So every objective reaches 175 sensors at 420 s on 40 GB GPUs (paired standard A with `--kt_host`, which
 `oed_run.py` switches on by itself), and on 80 GB or 196 GB GPUs also with everything stored in double
 precision where wanted (`--precision double` doubles the array term: paired standard A at 175 x 420
-is ~95 GB, i.e. GB200 only). Beyond the bold entries the numbers are the model, not runs; host memory
+is ~100 GB, i.e. GB200 only). Paired standard A at 175 x 420 without `--kt_host` is ~52 GB by the
+model (80 GB GPUs); it was run up to 152 sensors only. Beyond the bold entries the numbers are the model, not runs; host memory
 (raw `K` / `M` strips of a rank's candidates, `Kt` with `--kt_host`: 22 + 9 GB per rank at 175 x 420)
 is not the limit on 256 GB nodes with 4 ranks.
 
