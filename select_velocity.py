@@ -616,6 +616,8 @@ class GreedyState:
         self.solve64 = stda_arith in ("double", "mixed") or dtype == torch.float64
         self.mx64 = stda_arith == "double" or dtype == torch.float64
         self._value = self._base = None
+        # want_grad: score() also leaves the relaxation gradient d f / d w_c in last_grad (certificates.py)
+        self.want_grad, self.last_grad = False, float("nan")
         if self.paired:
             self._need(prob.a is not None and prob.gamma is not None, "a_tensor and gamma_red")
             self.Lam, self.u = z(0, 0), z(self.n, 0, self.nt)
@@ -767,6 +769,7 @@ class GreedyState:
     def score(self, c):
         p, s, rs, nt, sd, dt = self.p, self.s, self.rs, self.nt, self.sd, self.dt
         k, eye, c = len(self.S), self.eye, int(c)
+        self.last_grad = float("nan")
         Ccc = p.k_diag(c).to(sd)
         CS = p.k_cross(c).to(sd) if k else None
         if self.paired:
@@ -812,11 +815,27 @@ class GreedyState:
             Kc = K0 - Fd.T @ Fd
         else:
             Kc = K0
+        # Relaxation gradient (want_grad): d f / d w_c at w_c = 0, where w_c scales the noise precision of
+        # both channels of c.  In the candidate's own coordinates Kc = T (I + s C^post_cc) T with
+        # T = diag(I, I / lam_cc) (the velocity rows are innovations scaled by 1 / lam_cc), and
+        # H0 - F^T E0 = T s cov^post(y_c, q), Rc = T (G_c Gamma_post^2 G_c^T) T, so with t2 = diag(T^-2):
+        #   D: tr(t2 Kc) - dim,  goal A: ||T^-1 H||^2 / s^2,  goal D: tr(H' Gq_post^-1 H'^T) / s,  A: tr(t2 Rc).
+        want = self.want_grad
+        t2 = None
+        if want:
+            t2 = torch.ones(w, dtype=sd, device=self.dev)
+            if self.paired:
+                t2[nt:] = lcc ** 2
+            if self.obj == "doptimal":
+                self.last_grad = float((t2 * Kc.diagonal()).sum()) - w
         Lkc, info = torch.linalg.cholesky_ex(0.5 * (Kc + Kc.T))
-        if int(info) != 0:
+        ok = int(info) == 0
+        if not ok and not want:
             return NEG_INF
 
         if self.obj == "doptimal":
+            if not ok:
+                return NEG_INF
             gain = float(2.0 * torch.log(Lkc.diagonal()).sum())
             if self.paired:
                 gain += 2.0 * nt * math.log(float(lcc))
@@ -829,6 +848,17 @@ class GreedyState:
                 H0 = s * H0
             if k:
                 H0 = H0 - (Fm.T @ self.E0).to(sd)
+            if want:
+                Ht = H0 * t2.sqrt()[:, None]
+                if self.obj == "aqoi":
+                    self.last_grad = float((Ht ** 2).sum()) / s ** 2
+                elif self.gp[0] == "chol":
+                    self.last_grad = float((torch.linalg.solve_triangular(self.gp[1], Ht.T, upper=False) ** 2).sum()) / s
+                else:
+                    self.last_grad = float((Ht * torch.linalg.lu_solve(self.gp[1], self.gp[2], Ht.T).T).sum()) / s
+                del Ht
+            if not ok:
+                return NEG_INF
             Jc = torch.linalg.solve_triangular(Lkc, H0, upper=False)
             if self.obj == "aqoi":
                 gain = float((Jc ** 2).sum()) / s ** 2
@@ -855,6 +885,10 @@ class GreedyState:
                 Rc = M0 - XM - XM.T + X.T @ MX
             else:
                 Rc = M0
+            if want:
+                self.last_grad = float((t2 * Rc.diagonal()).sum())
+            if not ok:
+                return NEG_INF
             gain = float(torch.cholesky_solve(Rc, Lkc).diagonal().sum())
         val = self.base + gain
         return val if math.isfinite(val) else NEG_INF

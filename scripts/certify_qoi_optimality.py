@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""A-posteriori certificate for goal-oriented (QOI) sensor designs.
+"""A-posteriori "certificate" for goal-oriented (QOI) sensor designs -- HEURISTIC.
+
+The goal-oriented D objective is not submodular (lagrangian/CERTIFICATES.md, section 4), so the number
+computed here, min_S U(S), is NOT a proven upper bound on the optimum and the reported ratio is not a
+certified ratio.  The singleton fallback for failed candidates (Delta_i(S) <= Delta_i(empty)) also relies
+on diminishing returns.  For rigorous bounds use certificates.py / lagrangian/certify_oracle.py
+(QoI-sufficient oracle, Frank-Wolfe relaxation bound).
 
 Submodular-style bounds along prefixes of a fixed selection trajectory:
 
@@ -258,7 +264,8 @@ def _scan_marginals(
             pinned_ii=pinned_ii,
         )
         if not np.isfinite(f_aug):
-            # Monotone fallback Δ_i(S) <= Δ_i(∅) = f({i})
+            # Fallback Δ_i(S) <= Δ_i(∅) = f({i}): diminishing returns, i.e. assumes submodularity
+            # (NOT implied by monotonicity; not valid for this objective in general)
             if singleton_scores is not None and np.isfinite(singleton_scores[cand]):
                 raw = float(singleton_scores[cand])
                 n_fallback += 1
@@ -851,7 +858,10 @@ def main():
                 "precision": args.precision,
                 "selection": args.selection,
                 "checkpoint_rows": rows,
+                "rigorous": False,
                 "notes": [
+                    "HEURISTIC: goal-oriented D is not submodular, so U(S) is not a proven bound "
+                    "(see lagrangian/CERTIFICATES.md).",
                     "U(S)=f(S)+sum of top-k remaining marginals Δ_i(S).",
                     "Top-k uses budget k (not k-|S|), matching d_opt_certificate.",
                     "Failed Schur/QoI evals fall back to singleton Δ_i(∅)=f({i}).",
