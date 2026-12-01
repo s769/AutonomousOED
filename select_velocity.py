@@ -9,10 +9,15 @@ Math: lagrangian/VELOCITY_SCHUR.md.  Summary of what is kept and what a candidat
     Lam   (k, k)        Cholesky factor of A_S = I + s Gamma_SS            (velocity block, fp64)
     u     (n, k, nt)    conditioned pressure/velocity lag vectors of every candidate   (fp64)
     wq    (k, nq, ntq)  conditioned QoI/velocity lag vectors                           (fp64)
-    Kt    (k nt)^2      I + s C^S_SS : pressure Hessian given the velocity data of S
-    Lt    (k nt)^2      Cholesky factor of Kt (refactored once per greedy step)
+    Kt    (k nt)^2 / 2  I + s C^S_SS : pressure Hessian given the velocity data of S   (upper triangle)
+    Lt    (k nt)^2 / 2  Cholesky factor of Kt, refactored once per greedy step       (lower triangle)
     Bt,E0 (k nt, nqt)   B^S_S and E0 = Lt^-1 (s Bt)                      (goal objectives)
-    Mt,Q  (k nt)^2      M^S_SS and Q = Lt^-1 Mt Lt^-T                    (standard A)
+    Mt    (k nt)^2 / 2  M^S_SS                                           (standard A, upper triangle)
+
+  Kt and Lt share one (k nt) x (k nt + 1) array (PackedStore), allocated once for the budget.
+  Without velocity Kt only gains a border, so Lt is bordered in place and Kt is not stored: its
+  triangle then holds Mt.  Square arrays kept: one (D, goal objectives, standard A without
+  velocity) or two (standard A with paired velocity).
 
   A candidate c adds the 2 nt rows [p_c ; v~_c] (pressure, and its velocity whitened against the
   velocity data of S).  With the right-hand sides R = [s C^S_{S,c}, sqrt(s) T(u_c[S])] and
@@ -20,12 +25,16 @@ Math: lagrangian/VELOCITY_SCHUR.md.  Summary of what is kept and what a candidat
 
     Kc = K0 - F^T F              (2nt x 2nt)   residual Hessian of the new rows given the data of S
     Hc = H0 - F^T E0             (2nt x nqt)   residual cross-covariance with the QoI
-    Rc = M0 - F^T N - N^T F + F^T Q F,  N = Lt^-1 [M^S_{S,c}, T(y_c[S])]
+    Rc = Z^T M_hat Z,  Z = [-X; I],  X = Lt^-T F = Kt^-1 R        (standard A)
+       = M0 - X^T Mc - Mc^T X + X^T Mt X,   Mc = [M^S_{S,c}, T(y_c[S])]
 
     D          gain = 2 nt log lam_cc + log det Kc
     goal D     gain = -log det(I - Jc Gq_post(S)^-1 Jc^T / s),   Jc = chol(Kc)^-1 Hc
     goal A     gain = |Jc|_F^2 / s^2
     standard A gain = tr(Kc^-1 Rc)
+
+  Standard A does its two solves and the product Mt X in fp64 arithmetic on the fp32-stored factor
+  and Mt (products of stored entries are exact in fp64), so the big arrays stay single precision.
 
   Nothing of size (2 k nt)^2 is formed and no solve with nqt right-hand sides is done per
   candidate.  --velocity none is the same code with nt-row blocks [p_c] and reproduces the
