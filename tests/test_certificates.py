@@ -276,3 +276,11 @@ def test_topk_and_bounds_helpers():
     G = np.array([[1.0, 2.0, np.nan], [0.5, 3.0, 1.0]])
     v = cert.submodularity_violations(G)
     assert v["violations"] == 1 and v["max_ratio"] == 1.5
+
+
+def test_frank_wolfe_bound_rejects_infeasible_point():
+    g = np.ones(4)
+    with pytest.raises(ValueError):
+        cert.frank_wolfe_bound(1.0, g, np.ones(4), 2)  # sum w = 4 > k = 2
+    with pytest.raises(ValueError):
+        cert.frank_wolfe_bound(1.0, g, np.array([1.5, 0, 0, 0]), 2)

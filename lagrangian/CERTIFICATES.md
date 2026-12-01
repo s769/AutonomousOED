@@ -88,7 +88,8 @@ For monotone submodular `f` and any set `S` (Nemhauser, Wolsey & Fisher 1978; Mi
 
     OPT_k <= U(S) := f(S) + sum of the k largest Delta_i(S), i not in S
 
-(`f(O) <= f(S + O) <= f(S) + sum_{o in O \ S} Delta_o(S)`).  Any `S` gives a valid bound, so
+(`f(O) <= f(S + O) <= f(S) + sum_{o in O \ S} Delta_o(S)`).  Any `S` gives a valid bound (also with
+`|S| > k`, which `certify_oracle.py --greedy-max` uses), so
 `U_best = min` over the checkpoints, and the certified ratio is `f(S_greedy) / U_best`.  Note the sum is
 over `k`, not `k - |S|`.  Failed candidates may not be dropped (that can make `U` too small): they get
 their singleton gain (diminishing returns) or, for any objective, their gradient (F3).

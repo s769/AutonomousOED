@@ -114,7 +114,7 @@ def main():
     last = int(np.nonzero(run["sizes"] == k)[0][0])
     gains = np.nan_to_num(run["gains"][last], nan=-np.inf)
     gains[S] = -np.inf
-    T = list(S) + [int(c) for c in np.argsort(-gains)[: args.extra]]
+    T = [int(c) for c in S] + [int(c) for c in np.argsort(-gains)[: args.extra]]
     gq = None
     if obj == "qoi":
         import h5py

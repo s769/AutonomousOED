@@ -54,11 +54,13 @@ def submodular_bound(f_S, gains, k):
 
 
 def frank_wolfe_bound(f_w, grad, w, k):
-    """OPT_k <= f(w) + max_{w' in P_k} grad.(w' - w) for f concave on [0, 1]^n (and P_k containing every
+    """Requires w in P_k (checked).  OPT_k <= f(w) + max_{w' in P_k} grad.(w' - w) for f concave on [0, 1]^n (and P_k containing every
     0/1 design of size <= k).  The max of a linear function over P_k takes the k largest positive
     gradient entries."""
     g = np.asarray(grad, dtype=float)
     w = np.asarray(w, dtype=float)
+    if w.min() < 0 or w.max() > 1 + 1e-12 or w.sum() > k * (1 + 1e-12):
+        raise ValueError("w is not in P_k: the Frank-Wolfe bound needs a feasible point")
     return float(f_w) + topk_sum(np.maximum(g, 0.0), k) - float(g @ w)
 
 
@@ -290,9 +292,11 @@ class QoiOracle:
         return out
 
     # -- greedy on the submodular oracle with the bound at every step ----------------------------
-    def greedy_D(self, k, start=(), log=None):
-        """Greedy on g_D; at every set S_j along the way returns U(S_j) = g_D(S_j) + top-k marginals.
+    def greedy_D(self, k, start=(), log=None, max_size=None):
+        """Greedy on g_D; at every set S_j along the way returns U(S_j) = g_D(S_j) + top-k marginals
+        (a valid bound for any S_j, also beyond k sensors: the greedy runs to ``max_size``, default k).
         Returns (sensors, rows) with rows[j] = dict(size, g, topk, U)."""
+        max_size = k if max_size is None else int(max_size)
         S = [int(c) for c in start]
         w = np.zeros(self.n)
         w[S] = 1.0
@@ -309,7 +313,7 @@ class QoiOracle:
             rows.append(dict(size=len(S), g=gD, gA=gA, topk=top, U=gD + top))
             if log:
                 log(f"oracle greedy |S|={len(S)} g={gD:.6e} U={gD + top:.6e}")
-            if len(S) >= k:
+            if len(S) >= max_size or len(S) >= self.n:
                 break
             c = int(np.argmax(cand))
             S.append(c)
@@ -334,6 +338,8 @@ class QoiOracle:
             w = np.full(self.n, k / self.n)
         else:
             w = np.asarray(w0, dtype=float).copy()
+        if w.min() < 0 or w.max() > 1 or w.sum() > k * (1 + 1e-12):
+            raise ValueError("Frank-Wolfe start point outside P_k (the bound would not be valid)")
         H = self.H(w)
         hist, best = [], math.inf
         for t in range(iters + 1):

@@ -81,6 +81,8 @@ def main():
     ap.add_argument("--fw-iters", type=int, default=60)
     ap.add_argument("--fw-iters-D", type=int, default=20)
     ap.add_argument("--chunk", type=int, default=32)
+    ap.add_argument("--greedy-max", type=int, default=None,
+                    help="continue the oracle greedy beyond the budget (U(S) is valid for any S)")
     args = ap.parse_args()
     rank = int(os.environ.get("SLURM_PROCID", 0))
     ntasks = int(os.environ.get("SLURM_NTASKS", 1))
@@ -138,8 +140,8 @@ def main():
         res["oracle_values_at_designs"] = ref
         json.dump(res, open(out, "w"), indent=1)
 
-        if "goalD_greedy" not in res:
-            Sg, rows = orc.greedy_D(k, log=(lambda m: log(m)) if True else None)
+        if "goalD_greedy" not in res or (args.greedy_max and len(res["goalD_greedy"]["rows"]) < args.greedy_max + 1):
+            Sg, rows = orc.greedy_D(k, log=log, max_size=args.greedy_max)
             best = min(rows, key=lambda r: r["U"])
             res["goalD_greedy"] = dict(S=Sg, rows=rows, U_best=best["U"], U_best_size=best["size"])
             json.dump(res, open(out, "w"), indent=1)
@@ -157,7 +159,7 @@ def main():
             json.dump(res, open(out, "w"), indent=1)
         if "goalD_fw" not in res and args.fw_iters_D > 0:
             w0 = np.zeros(n)
-            w0[res["goalD_greedy"]["S"]] = 1.0
+            w0[res["goalD_greedy"]["S"][:k]] = 1.0  # the greedy may run beyond k: start from a feasible point
             fw = orc.frank_wolfe(k, "D", w0=w0, iters=args.fw_iters_D, log=log)
             res["goalD_fw"] = dict(best_bound=fw["best_bound"], history=fw["history"])
             json.dump(res, open(out, "w"), indent=1)
