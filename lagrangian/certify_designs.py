@@ -34,10 +34,24 @@ FILES = sv.FILES
 OUT = sv.OUT
 
 
-def files(tag):
-    m = re.fullmatch(r"(eul|lag)_nt(\d+)(_VP)?", tag)
+def files(tag, vel_noise_ratio=1.0):
+    """Operator files of a setup tag <eul|lag>_nt<nt>[_VP][_vnr<alpha>].  A _vnr<alpha> tag (a design selected
+    by oed_run.py at velocity noise ratio alpha) is accepted only for _VP and only when vel_noise_ratio equals
+    that alpha (certify_designs.py --vel-noise-ratio); otherwise it is refused rather than certified at another
+    ratio."""
+    m = re.fullmatch(r"(eul|lag)_nt(\d+)(_VP)?(?:_vnr([0-9.eE+-]+))?", tag)
     if not m:
         raise ValueError(f"bad tag {tag}")
+    if m.group(4) is not None:
+        try:
+            a = float(m.group(4))
+        except ValueError:
+            raise ValueError(f"bad tag {tag}") from None
+        if not m.group(3):
+            raise ValueError(f"{tag}: _vnr needs the paired velocity setup (_VP)")
+        if a != float(vel_noise_ratio):
+            raise ValueError(f"{tag} was selected at velocity noise ratio {a:g}: certify it with "
+                             f"--vel-noise-ratio {a:g} (got {float(vel_noise_ratio):g})")
     eul, nt, paired = m.group(1) == "eul", int(m.group(2)), bool(m.group(3))
     base = f"{m.group(1)}_nt{nt}"
     native = eul and nt == 420
@@ -110,7 +124,7 @@ def main():
             log(f"{name}: done already")
             continue
         S = np.loadtxt(f"{args.designs_dir}/{dname}.txt", usecols=0, ndmin=1).astype(int).tolist()[:k_budget]
-        kf, bf, mf, lag, paired = files(tag)
+        kf, bf, mf, lag, paired = files(tag, args.vel_noise_ratio)
         goal, stda = obj in ("qoi", "aqoi"), obj in sv.STDA_WEIGHT
         mf = mf.get(obj)
         prob = None

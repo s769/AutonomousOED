@@ -82,10 +82,17 @@ def test_rejects_t_inconsistent_with_budget(cases):
 
 
 def test_certificate_tags_refuse_noise_ratio_designs():
-    """The certificate scripts build the paired velocity problem with noise_ratio = 1.0.  A design selected
-    with alpha != 1 is named ..._VP_vnr<alpha> by oed_run.py; its tag must be refused rather than certified
-    silently under alpha = 1."""
+    """A design selected with alpha != 1 is named ..._VP_vnr<alpha> by oed_run.py.  Without the ratio (the
+    scripts that build the paired problem with noise_ratio = 1.0, or certify_designs.py without
+    --vel-noise-ratio) its tag is refused rather than certified silently under alpha = 1; with
+    --vel-noise-ratio <alpha> (files(tag, alpha)) it is accepted and certified at that ratio."""
     assert cs.files("lag_nt256_VP")[4] is True and cs.files("eul_nt420")[4] is False
     for tag in ("lag_nt420_VP_vnr0.0154", "eul_nt256_VP_vnr2"):
         with pytest.raises(ValueError):
             cs.files(tag)
+    assert cs.files("lag_nt420_VP_vnr0.0154", 0.0154)[4] is True
+    assert cs.files("eul_nt256_VP_vnr2", 2.0)[3] is False
+    assert cs.files("lag_nt420_VP_vnr0.0154", 0.0154)[0] == cs.files("lag_nt420_VP")[0]
+    for tag, a in (("lag_nt420_VP_vnr0.0154", 0.02), ("lag_nt420_vnr0.0154", 0.0154), ("lag_nt420_VP_vnrx", 1.0)):
+        with pytest.raises(ValueError):
+            cs.files(tag, a)
