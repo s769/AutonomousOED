@@ -182,7 +182,7 @@ def main():
     for row in out:
         cr = row["certified_ratio"]
         ur = row["uniform_ratio"]
-        print(f"{row['design']:24s} f={'None' if row['f_S'] is None else format(row['f_S'], '.6g'):>12} "
+        print(f"{row['design']:24s} f={'-' if row['f_S'] is None else format(row['f_S'], '.6g'):>12} "
               f"best={row['best_rigorous_bound'] and format(row['best_rigorous_bound'], '.6g')} "
               f"({row['best_bound_kind']}) ratio={cr and format(cr, '.4f')} adhoc175={ur and format(ur, '.4f')} "
               f"heur={row['heuristic_ratio'] and format(row['heuristic_ratio'], '.4f')}")
