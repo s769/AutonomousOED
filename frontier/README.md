@@ -127,11 +127,11 @@ globus task show <task id>          # progress; a re-run with --sync-level check
 ## 2. Frontier setup (once)
 
 The `frontier` branch has to be on GitHub first. It was committed on Perlmutter but not pushed; the owner
-pushes it with `git -C ~/AutonomousOED push origin frontier`.
+has merged it into `main` and pushed it.
 
 ```bash
 cd /ccs/proj/geo165/$USER   # or anywhere; the clone is small
-git clone -b frontier https://github.com/s769/AutonomousOED.git && cd AutonomousOED
+git clone https://github.com/s769/AutonomousOED.git && cd AutonomousOED
 bash frontier/setup_env.sh  # login node (needs internet); builds /ccs/proj/geo165/$USER/envs/aoed-frontier
 source frontier/env.sh      # check: AOED_DATA_ROOT points at the transferred tree
 python -m pytest -q tests   # CPU unit tests (~20 min on a Perlmutter login node), optional
