@@ -58,9 +58,8 @@ def main():
                 sorted(glob.glob(f"{args.cert_dir}/runs_extra/doptimal_{t}__*.json")):
             if os.path.exists(p):
                 vals[os.path.basename(p)[:-5]] = json.load(open(p))["U_marg_best"]
-        p = f"{args.cert_dir}/udescent/udescent_doptimal_{t}.json"
-        if os.path.exists(p):
-            vals["udescent"] = json.load(open(p))["U_best"]
+        for p in sorted(glob.glob(f"{args.cert_dir}/udescent*/udescent_doptimal_{t}.json")):
+            vals[os.path.basename(os.path.dirname(p))] = json.load(open(p))["U_best"]
         return vals
 
     def best_marg(o, t):
