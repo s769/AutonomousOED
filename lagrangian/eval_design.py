@@ -22,7 +22,7 @@ nt_obs < 420, form the joint data-space Hessian K = I + s C and report
 QoI window is always the full 420 s; B keeps all QoI columns.
 Matches AutInv compute_map_mp (q_map = s B^T K^{-1} d) -- validated on the 175 set.
 """
-import argparse, json, time
+import argparse, functools, json, time
 import multiprocessing as mp
 import numpy as np
 import h5py
@@ -101,12 +101,22 @@ if len(Vset):
     gVV = g_rows[pos[Vset], :]
 
 
-def read_row(i):
-    if args.eulerian:
+def read_row(i, cols):
+    """Row strip of sensor i restricted to the design columns, shape (nt, len(cols)*nt).
+    Workers return only these columns: returning the full 600-sensor strip (850 MB at nt = 420) sent
+    3.4x the data through the pool pipe and, for the 2-D file, read 3.4x the chunks from Lustre.
+    On a GPU node (32 cores, 224 GiB cgroup cap that also counts page cache) the old full-strip
+    read of the 2-D file took ~700 s per 175-sensor design; this one takes ~120 s."""
+    if args.eulerian:  # chunked (NT, NT): read only the design's column blocks (~len(cols)/NS of the strip)
+        out = np.empty((nt, len(cols) * nt))
         with h5py.File(args.k_2d, "r") as h:
-            return h["K_matrix"][i * NT:i * NT + nt, :].reshape(nt, NS, NT)[:, :, :nt]
-    with h5py.File(args.k_flat, "r") as h:
-        return h["mat"][(i * NT) * N:(i * NT + nt) * N].reshape(nt, NS, NT)[:, :, :nt]
+            d = h["K_matrix"]
+            for a, j in enumerate(cols):
+                out[:, a * nt:(a + 1) * nt] = d[i * NT:i * NT + nt, j * NT:j * NT + nt]
+        return out
+    with h5py.File(args.k_flat, "r") as h:  # flat: rows are contiguous, read the whole strip
+        blk = h["mat"][(i * NT) * N:(i * NT + nt) * N]
+    return np.ascontiguousarray(blk.reshape(nt, NS, NT)[:, cols, :nt]).reshape(nt, len(cols) * nt)
 
 
 def evaluate(name, S):
@@ -122,9 +132,12 @@ def evaluate(name, S):
     k, kv = len(S), len(vids)
     n = (k + kv) * nt
     K = np.empty((n, n), order="F")
+    log(f"{name}: reading {k} K row strips ({args.workers} workers)")
     with mp.get_context("fork").Pool(args.workers) as pool:
-        for a, blk in enumerate(pool.imap(read_row, S.tolist(), chunksize=1)):
-            K[a * nt:(a + 1) * nt, :k * nt] = blk[:, S, :].reshape(nt, k * nt)
+        for a, blk in enumerate(pool.imap(functools.partial(read_row, cols=S), S.tolist(), chunksize=1)):
+            K[a * nt:(a + 1) * nt, :k * nt] = blk
+            if (a + 1) % 25 == 0 or a + 1 == k:
+                log(f"{name}: K rows {a + 1}/{k}")
     B = np.empty((n, nq))
     with h5py.File(lc.FILES + "/GFqs_prior_4_2d.h5", "r") as h:
         Bd = h["B"]
@@ -149,6 +162,7 @@ def evaluate(name, S):
             B[k * nt:] *= w
             for key in d:
                 d[key][k * nt:] *= w
+    log(f"{name}: K and B assembled (n = {n}); Cholesky")
     K *= s
     K.reshape(-1, order="A")[:: n + 1] += 1.0
     L, info = lapack.dpotrf(K, lower=1, overwrite_a=1)
@@ -157,6 +171,7 @@ def evaluate(name, S):
            "vel_noise_ratio": args.vel_noise_ratio if kv else None,
            "pressure": "eulerian" if args.eulerian else "lagrangian",
            "logdet_K": float(2 * np.log(L.diagonal()).sum())}
+    log(f"{name}: Cholesky done; triangular solves")
     E = sla.solve_triangular(L, B, lower=True, overwrite_b=True, check_finite=False)  # L^{-1} B
     Mq = s * (E.T @ E)  # = Gamma_q - Gamma_q,post
     out["qoi_var_frac"] = float((np.trace(Gq) - np.trace(Mq)) / np.trace(Gq))
