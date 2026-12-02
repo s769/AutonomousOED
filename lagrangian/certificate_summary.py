@@ -4,7 +4,7 @@
 Reads <cert-dir>/runs/<design>.json (certify_designs.py), <cert-dir>/oracle/oracle_<tag>.json
 (certify_oracle.py) and the cross-evaluated objective values (matrix32_compare.json, for uniform175),
 and writes <cert-dir>/certificates.csv with, per design: f(S) and every bound on the optimum of
-(objective, setup), the best rigorous one, the certified ratio f(S) / best bound, the ratio of the uniform
+(objective, setup), the best rigorous one, the certified ratio f(S) / best bound, the ratio of the ad hoc 175
 baseline, and the heuristic submodular-style number for the non-submodular objectives.
 
 Bounds on OPT_k(objective, setup) are pooled over all runs of that pair (a bound on the optimum does not
@@ -184,7 +184,7 @@ def main():
         ur = row["uniform_ratio"]
         print(f"{row['design']:24s} f={row['f_S'] if row['f_S'] is None else format(row['f_S'], '.6g'):>12} "
               f"best={row['best_rigorous_bound'] and format(row['best_rigorous_bound'], '.6g')} "
-              f"({row['best_bound_kind']}) ratio={cr and format(cr, '.4f')} uniform={ur and format(ur, '.4f')} "
+              f"({row['best_bound_kind']}) ratio={cr and format(cr, '.4f')} adhoc175={ur and format(ur, '.4f')} "
               f"heur={row['heuristic_ratio'] and format(row['heuristic_ratio'], '.4f')}")
 
 
