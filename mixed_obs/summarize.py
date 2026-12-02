@@ -23,6 +23,8 @@ def main():
     ap.add_argument("csv")
     ap.add_argument("--out", required=True)
     ap.add_argument("--tol", type=float, default=0.05, help="relative tolerance for 'enough'")
+    ap.add_argument("--base", default=None, help="only this base (e.g. full600)")
+    ap.add_argument("--mode", default=None, help="only this mode (A or B)")
     a = ap.parse_args()
     rows = list(csv.DictReader(open(a.csv)))
     metrics = [("qoi_rel_err_clean", "QoI rel. error, noise-free"), ("qoi_rel_err_noisy", "QoI rel. error, 1% noise"),
@@ -30,13 +32,25 @@ def main():
                ("m_int_rel_err_noisy", "time-integrated parameter error, 1% noise"), ("qvar", "qvar (expected)")]
     # (setup, mode, base, branch) -> {n: row}
     sweeps = defaultdict(dict)
+    ends = defaultdict(dict)  # full-600 endpoints: velocity only (B0) and everything (B_full600_all)
     for r in rows:
         g = r["group"]
-        if g in ("B0",) or "_" not in g:
+        if g == "B0":
+            ends[r["setup"]][("B", 0)] = r
+            continue
+        if g == "B_full600_all":
+            ends[r["setup"]][("B", 600)] = ends[r["setup"]][("A", 600)] = r
             continue
         mode, base = g.split("_", 1)
         n = int(r["n_v"]) if mode == "A" else int(r["n_p"])
+        if (a.base and base != a.base) or (a.mode and mode != a.mode):
+            continue
         sweeps[(r["setup"], mode, base, r["branch"])][n] = r
+    for k, sw in sweeps.items():
+        if k[2] == "full600":
+            for (mode, n), r in ends[k[0]].items():
+                if mode == k[1]:
+                    sw.setdefault(n, r)
     out = []
     for key, title in metrics:
         out.append(f"\n## {title} (`{key}`)\n")
@@ -56,7 +70,7 @@ def main():
                     nmax = max(vals)
                     ref = vals.get(nmax)
                     enough = ""
-                    if ref is not None and nmax in (175, 600):
+                    if ref is not None and nmax in (175, 600):  # full base reached
                         ok = [n for n in sorted(vals) if vals[n] is not None and vals[n] <= ref * (1 + a.tol)]
                         enough = str(ok[0]) if ok else ""
                     cells = [("" if vals.get(n) is None else f"{vals[n]:.4f}") for n in ns]

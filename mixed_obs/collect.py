@@ -18,41 +18,30 @@ import os
 
 N = 600
 
-PRESSURE_SET = {"A_unif": "uniform175", "A_doptimal": "doptimal_{tag}", "A_aqoi": "aqoi_{tag}", "A_qoi": "qoi_{tag}",
-                "B1": "none", "B0": "none", "C": "joint"}
+RULE = {"first": "first n in the base order", "geo": "geographic farthest-point within the base",
+        "allP": "all"}
 
 
 def describe(group, branch, tag):
-    """(pressure set, velocity set, objective used) for a configuration."""
-    obj = branch.get("objective", "")
-    name = branch["name"]
-    if group.startswith("A_"):
-        pset = PRESSURE_SET[group].format(tag=tag)
-        vdesc = {"first": f"first n of {pset} order", "geo": "geographic farthest-point (600)"}.get(name, None)
-        if vdesc is None:
-            if name.startswith("rand"):
-                vdesc = f"random order {name[4:]} (600)"
-            elif name.startswith("gV_"):
-                vdesc = f"greedy {obj} among 600 | pressure"
-            elif name.startswith("gS_"):
-                vdesc = f"greedy {obj} among the pressure sites | pressure"
-            else:
-                vdesc = name
-        return pset, vdesc, obj or "evaluate"
-    if group == "B1":
-        vdesc = {"geo": "geographic farthest-point (600)", "rand0": "random order 0 (600)"}.get(name, f"greedy {obj} among 600")
-        return "none", vdesc, obj or "evaluate"
+    """(base, pressure set, velocity set, subset rule / objective) of a configuration.
+    A_<base>: pressure at every base sensor, velocity subset; B_<base>: velocity at every base sensor,
+    pressure subset (B_full600: velocity at all 600 eliminated exactly); B0: velocity at all 600 only."""
+    name, obj = branch["name"], branch.get("objective", "")
     if group == "B0":
-        return "none", "all 600", "evaluate"
-    if group.startswith("B2_"):
-        X = group[3:]
-        vdesc = f"B1 greedy {X} (175)"
-        pdesc = {f"gP_{X}": f"greedy {X} among 600 | velocity", f"orderP_{X}": f"{X}_{tag} order",
-                 "orderP_unif": "uniform175 order"}.get(name, name)
-        return pdesc, vdesc, obj or "evaluate"
-    if group == "C":
-        return f"joint greedy {obj}", f"joint greedy {obj}", obj
-    return group, name, obj
+        return "full600", "none", "all 600", "velocity only"
+    if group == "B_full600_all":
+        return "full600", "all 600", "all 600", "all"
+    mode, base = group.split("_", 1)
+    base = base.replace("adhoc175", "adhoc175")
+    if name.startswith(("gV_", "gP_")):
+        rule = f"greedy {obj} within the base (conditioned)"
+    elif name.startswith("rand"):
+        rule = f"random order {name[4:]} within the base"
+    else:
+        rule = RULE.get(name, name)
+    if mode == "A":
+        return base, f"all {base}", rule, rule
+    return base, rule, f"all {base}", rule
 
 
 def main():
@@ -74,7 +63,7 @@ def main():
             tag = setup
             steps = js["steps"]
             nf = js["n_forced"]
-            pset, vset, obj = describe(group, br, tag)
+            base, pset, vset, obj = describe(group, br, tag)
             # design file (full selection order of this branch, forced part included)
             dname = f"{setup}__{group}__{br['name']}"
             with open(f"{a.out}/designs/{dname}.txt", "w") as fh:
@@ -95,15 +84,17 @@ def main():
                 ch = picks[:k]
                 cur.append({"k": k, "n_p": sum(1 for c in ch if c < N), "n_v": sum(1 for c in ch if c >= N),
                             **{x: r.get(x) for x in ("channel", "doptimal", "aqoi", "qoi", "qvar", "qerr_noisy", "qerr_clean")}})
-            curves.setdefault(setup, {})[f"{group}/{br['name']}"] = {"pressure_set": pset, "velocity_set": vset,
+            curves.setdefault(setup, {})[f"{group}/{br['name']}"] = {"base": base, "pressure_set": pset, "velocity_set": vset,
                                                                     "objective": obj, "n_forced": nf, "steps": cur}
             for kp in js["prefixes"]:
+                if kp == 0:  # empty design (B_full600 before any pressure): the velocity-only row is B0
+                    continue
                 r = steps[-1] if group == "B0" else steps[kp - 1]
                 c = cur[-1] if group == "B0" else cur[kp - 1]
                 key = f"{js['setup']}/{group}/{br['name']}/{kp}"
                 e = errs.get(key) or errs.get(f"{js['setup']}/{group}/forced/{kp}", {})
                 rows.append({"config": f"{setup}/{group}/{br['name']}/k{kp}", "setup": setup, "group": group,
-                             "branch": br["name"], "pressure_set": pset, "velocity_set": vset, "n_p": c["n_p"],
+                             "branch": br["name"], "base": base, "mode": group.split("_")[0], "pressure_set": pset, "velocity_set": vset, "n_p": c["n_p"],
                              "n_v": c["n_v"], "objective_used": obj, "D_logdetK": r["doptimal"], "f_aqoi": r.get("aqoi"),
                              "goalD": r.get("qoi"), "qvar": r.get("qvar"), "qoi_rel_err_noisy": r.get("qerr_noisy"),
                              "qoi_rel_err_clean": r.get("qerr_clean"),

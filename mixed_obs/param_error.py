@@ -68,6 +68,8 @@ def load_configs(paths, only_prefixes=None):
         nt = int(js["nt"])
         for kp in z["prefixes"]:
             kp = int(kp)
+            if kp == 0 or f"y_{kp}" not in z.files:  # empty design (no data): nothing to evaluate
+                continue
             rel = kp - int(js["n_forced"])
             if only_prefixes is not None and rel not in only_prefixes:
                 continue

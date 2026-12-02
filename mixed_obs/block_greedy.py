@@ -333,7 +333,9 @@ class BlockGreedy:
         k, nt = snap["k"], self.nt
         self.k = k
         self.picks, self.Lc, self.zs, self.val = list(snap["picks"]), list(snap["Lc"]), list(snap["zs"]), dict(snap["val"])
-        self.W[: k * nt] = snap["W"].to(self.dev)
+        step = 4096  # chunked host -> device copy: no full-size temporary on the GPU
+        for a in range(0, k * nt, step):
+            self.W[a : min(a + step, k * nt)].copy_(snap["W"][a : min(a + step, k * nt)])
         self.W[k * nt :] = 0.0
         self.Dres.copy_(snap["Dres"].to(self.dev))
         self.dres.copy_(snap["dres"].to(self.dev))
