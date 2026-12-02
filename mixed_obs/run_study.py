@@ -52,6 +52,8 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--s", type=float, default=1e4)
     ap.add_argument("--groups", default=None, help="comma list: run only these groups")
+    ap.add_argument("--vel-noise-ratio", type=float, default=1.0,
+                    help="velocity / pressure noise variance ratio alpha (whitened velocity rows; default 1)")
     ap.add_argument("--no_mpi", action="store_true")
     args = ap.parse_args()
     if args.no_mpi:
@@ -73,7 +75,7 @@ def main():
     nt = int(ntag[2:])
     spec = json.load(open(args.spec))
     os.makedirs(args.out, exist_ok=True)
-    base_ops = co.CascadiaOps(pressure, nt, s=args.s, device=dev)
+    base_ops = co.CascadiaOps(pressure, nt, s=args.s, device=dev, vel_noise_ratio=args.vel_noise_ratio)
     ops = base_ops
     log(f"setup {args.setup}: ops loaded on {size} ranks, nqt={ops.nqt}, K={ops.k_path}")
     only = set(args.groups.split(",")) if args.groups else None
@@ -167,6 +169,7 @@ def main():
                 chk[str(kp)] = {"qerr_from_y": e, "qerr_incremental": [qi["qerr_noisy"], qi["qerr_clean"]]}
             if rank == 0:
                 out = {"setup": args.setup, "group": gname, "branch": br, "n_forced": len(forced), "s": args.s,
+                       "vel_noise_ratio": args.vel_noise_ratio,
                        "nt": nt, "pressure": pressure, "base": grp.get("base"),
                        "velocity_conditioned": bool(vcond), "val0": getattr(ops, "val0", None), "steps": frec + recs, "prefixes": pre,
                        "check_q_from_y": chk, "max_diag_mismatch": st.max_diag_mismatch,
