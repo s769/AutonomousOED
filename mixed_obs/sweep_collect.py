@@ -14,10 +14,14 @@ import glob
 import json
 import math
 import os
+import sys
 
 import numpy as np
 
-O = "/pscratch/sd/s/skw/CDS_SHARED/mw-mesh-420s/files/lagr_oed"
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import aoed_paths  # noqa: E402  (data locations; AOED_DATA_ROOT redirects them)
+
+O = aoed_paths.OUT
 VALS = ["doptimal", "aqoi", "qoi", "qvar", "qerr_noisy", "qerr_clean"]
 SPLIT = ["qvar_fc", "qvar_win", "qerr_fc_noisy", "qerr_fc_clean", "qerr_win_noisy", "qerr_win_clean"]
 MINT = ["m_int_noisy", "m_int_clean"]

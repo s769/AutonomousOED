@@ -64,8 +64,11 @@ import torch
 import torch.nn.functional as TF
 
 # Same constants as lagrangian/lagr_common.py (kept in sync by a unit test).
-FILES = "/pscratch/sd/s/skw/CDS_SHARED/mw-mesh-420s/files"
-OUT = FILES + "/lagr_oed"
+sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+import aoed_paths  # noqa: E402  (data locations; AOED_DATA_ROOT redirects them)
+
+FILES = aoed_paths.FILES
+OUT = aoed_paths.OUT
 RHO_G = 1025.0 * 9.80665e-6
 
 OBJECTIVES = ("doptimal", "qoi", "aqoi", "aoptimal", "adisp", "ahist")

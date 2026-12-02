@@ -24,6 +24,9 @@ import matplotlib.pyplot as plt
 import numpy as np
 import seaborn as sns
 
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import aoed_paths  # noqa: E402  (data locations; AOED_DATA_ROOT redirects them)
+
 sns.set_context("talk")
 sns.set_style("whitegrid")
 plt.rcParams["font.weight"] = "bold"
@@ -67,11 +70,11 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument(
         "--sensors_file",
-        default="/global/homes/s/srvenkat/mesh_generation/mw-mesh-300m-sens-12x50-latlon.csv",
+        default=aoed_paths.MESH + "/mw-mesh-300m-sens-12x50-latlon.csv",
     )
     ap.add_argument(
         "--qoi_locations_file",
-        default="/global/homes/s/srvenkat/mesh_generation/mw-mesh-300m-qoi-21-latlon.csv",
+        default=aoed_paths.MESH + "/mw-mesh-300m-qoi-21-latlon.csv",
     )
     ap.add_argument("--dopt", required=True, help="QoI D-opt selection file")
     ap.add_argument("--aopt", required=True, help="QoI A-opt selection file")

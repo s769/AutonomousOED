@@ -50,7 +50,11 @@ def main():
     ap.add_argument("--out-dir", default=sv.OUT + "/certificates/relax_lower")
     ap.add_argument("--r-sq", type=float, default=1e4)
     ap.add_argument("--budget", type=int, default=175)
+    ap.add_argument("--vel-noise-ratio", type=float, default=1.0,
+                    help="velocity / pressure noise variance ratio alpha for the _VP setups (as certify_designs.py; default 1). Use a separate --out-dir per alpha")
     args = ap.parse_args()
+    if not args.vel_noise_ratio > 0:
+        ap.error("--vel-noise-ratio must be positive")
     rank = int(os.environ.get("SLURM_PROCID", 0))
     ntasks = int(os.environ.get("SLURM_NTASKS", 1))
     ngpu = torch.cuda.device_count() if torch.cuda.is_available() else 0
@@ -73,7 +77,7 @@ def main():
         out = f"{args.out_dir}/relax_lower_{name}.m{m}.json"
         if os.path.exists(out):
             continue
-        kf, bf, mf, lag, paired = files(tag)
+        kf, bf, mf, lag, paired = files(tag, args.vel_noise_ratio)
         S = np.loadtxt(f"{args.designs_dir}/{name}.txt", usecols=0, ndmin=1).astype(int)[:k]
         z = np.load(f"{args.runs_dir}/{name}.npz")
         last = int(np.nonzero(z["sizes"] == k)[0][0])
@@ -93,7 +97,7 @@ def main():
         if paired:
             vel = dict(a=sv._load_npz(sv.FILES + "/a_tensor_600_sensors.npz", "a_tensor"),
                        gamma=sv._load_npz(sv.OUT + "/gamma_red_600_sensors.npz", "gamma"), lagrangian=lag,
-                       rho_g=sv.RHO_G, noise_ratio=1.0)
+                       rho_g=sv.RHO_G, noise_ratio=args.vel_noise_ratio)
             if goal:
                 vel["aq"] = sv._load_npz(sv.OUT + "/aq_tensor_600_sensors.npz", "aq_tensor")
             if stda:
@@ -109,7 +113,7 @@ def main():
                 st.append(c, refresh=False)
             st.refresh()
             v = float(st.value)
-            res = dict(design=name, objective=obj, tag=tag, m=m, t=t, s_prime=t * s, value_at_s_prime=v,
+            res = dict(design=name, objective=obj, tag=tag, m=m, t=t, vel_noise_ratio=(args.vel_noise_ratio if paired else None), s_prime=t * s, value_at_s_prime=v,
                        f_w=relaxed_value(obj, v, t), seconds=round(time.time() - t00, 1))
             json.dump(res, open(out, "w"))
             print(f"[r{rank} {time.time() - t00:7.1f}s] {name} m={m}: f(w)={res['f_w']:.8e}", flush=True)

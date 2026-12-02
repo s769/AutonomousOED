@@ -54,6 +54,10 @@ def main():
     ap.add_argument("--groups", default=None, help="comma list: run only these groups")
     ap.add_argument("--vel-noise-ratio", type=float, default=1.0,
                     help="velocity / pressure noise variance ratio alpha (whitened velocity rows; default 1)")
+    ap.add_argument("--p-noisy", default=None,
+                    help="noisy pressure data file instead of the standard one; {p} is replaced by eul / lag")
+    ap.add_argument("--v-noisy", default=None,
+                    help="noisy velocity data file instead of the one matching alpha; {p} is replaced by eul / lag")
     ap.add_argument("--no_mpi", action="store_true")
     args = ap.parse_args()
     if args.no_mpi:
@@ -75,7 +79,9 @@ def main():
     nt = int(ntag[2:])
     spec = json.load(open(args.spec))
     os.makedirs(args.out, exist_ok=True)
-    base_ops = co.CascadiaOps(pressure, nt, s=args.s, device=dev, vel_noise_ratio=args.vel_noise_ratio)
+    base_ops = co.CascadiaOps(pressure, nt, s=args.s, device=dev, vel_noise_ratio=args.vel_noise_ratio,
+                             p_noisy=(args.p_noisy.format(p=pressure) if args.p_noisy else None),
+                             vel_noisy=(args.v_noisy.format(p=pressure) if args.v_noisy else None))
     ops = base_ops
     log(f"setup {args.setup}: ops loaded on {size} ranks, nqt={ops.nqt}, K={ops.k_path}")
     only = set(args.groups.split(",")) if args.groups else None

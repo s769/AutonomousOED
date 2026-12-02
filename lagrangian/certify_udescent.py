@@ -40,7 +40,11 @@ def main():
     ap.add_argument("--steps", type=int, default=8)
     ap.add_argument("--cands", type=int, default=24)
     ap.add_argument("--drops", type=int, default=3)
+    ap.add_argument("--vel-noise-ratio", type=float, default=1.0,
+                    help="velocity / pressure noise variance ratio alpha for the _VP setups (as certify_designs.py; default 1). Use a separate --out-dir per alpha")
     args = ap.parse_args()
+    if not args.vel_noise_ratio > 0:
+        ap.error("--vel-noise-ratio must be positive")
     from mpi4py import MPI
     comm = MPI.COMM_WORLD
     rank, size = comm.Get_rank(), comm.Get_size()
@@ -52,7 +56,7 @@ def main():
     obj, tag = split_name(args.design)
     if obj != "doptimal":
         raise SystemExit("U(S) is a proven bound only for the (submodular) D objective")
-    kf, bf, mf, lag, paired = files(tag)
+    kf, bf, mf, lag, paired = files(tag, args.vel_noise_ratio)
     s, k = float(args.r_sq), int(args.budget)
     os.makedirs(args.out_dir, exist_ok=True)
     t00 = time.time()
@@ -71,7 +75,7 @@ def main():
     if paired:
         vel = dict(a=sv._load_npz(sv.FILES + "/a_tensor_600_sensors.npz", "a_tensor"),
                    gamma=sv._load_npz(sv.OUT + "/gamma_red_600_sensors.npz", "gamma"), lagrangian=lag,
-                   rho_g=sv.RHO_G, noise_ratio=1.0)
+                   rho_g=sv.RHO_G, noise_ratio=args.vel_noise_ratio)
 
     def U_of(S):
         """(U(S), f(S), gains of all candidates outside S) -- every rank returns the same values."""
@@ -118,10 +122,12 @@ def main():
         U, S, f, g = best
         log(f"step {step}: |S|={len(S)} U={U:.8e}")
         if rank == 0:
-            json.dump(dict(design=args.design, U_best=min(h["U"] for h in hist), history=hist),
+            json.dump(dict(design=args.design, U_best=min(h["U"] for h in hist), history=hist,
+                           vel_noise_ratio=(args.vel_noise_ratio if paired else None)),
                       open(f"{args.out_dir}/udescent_{args.design}.json", "w"), indent=1)
     if rank == 0:
-        json.dump(dict(design=args.design, U_best=min(h["U"] for h in hist), history=hist),
+        json.dump(dict(design=args.design, U_best=min(h["U"] for h in hist), history=hist,
+                           vel_noise_ratio=(args.vel_noise_ratio if paired else None)),
                   open(f"{args.out_dir}/udescent_{args.design}.json", "w"), indent=1)
     log(f"{args.design}: U_best={min(h['U'] for h in hist):.8e} after {len(hist)} evaluations")
 

@@ -175,6 +175,10 @@ def main():
                     "names (independent jobs on the same output directory)")
     ap.add_argument("--tag", default=None, help="suffix of this job's results file (results_g<group><tag>.jsonl; "
                     "default _<SLURM_JOB_ID>, so concurrent jobs never append to the same file)")
+    ap.add_argument("--p-noisy", default=None,
+                    help="noisy pressure data file instead of the standard one; {p} is replaced by eul / lag")
+    ap.add_argument("--v-noisy", default=None,
+                    help="noisy velocity data file instead of the one matching alpha; {p} is replaced by eul / lag")
     ap.add_argument("--no_mpi", action="store_true")
     args = ap.parse_args()
     if args.no_mpi:
@@ -241,7 +245,9 @@ def main():
             if dev.type == "cuda":
                 torch.cuda.empty_cache()
             pressure, ntag = d["setup"].split("_")
-            base = co.CascadiaOps(pressure, int(ntag[2:]), s=s, device=dev, vel_noise_ratio=args.vel_noise_ratio)
+            base = co.CascadiaOps(pressure, int(ntag[2:]), s=s, device=dev, vel_noise_ratio=args.vel_noise_ratio,
+                                   p_noisy=(args.p_noisy.format(p=pressure) if args.p_noisy else None),
+                                   vel_noisy=(args.v_noisy.format(p=pressure) if args.v_noisy else None))
             cur = d["setup"]
             log(f"setup {cur} loaded")
         pressure, ntag = cur.split("_")
@@ -256,6 +262,7 @@ def main():
         if lr == 0:
             row = {"name": d["name"], "group": d.get("group"), "setup": cur, "nt": nt, "pressure": pressure, "s": s,
                    "vel_noise_ratio": args.vel_noise_ratio,
+                   **({"data": base.files["data"]} if (args.p_noisy or args.v_noisy) else {}),
                    "n_channels": len(d["seq"]), "vcond": len(d.get("vcond") or []), "meta": d.get("meta", {}), **res}
             if ys:
                 write_y(args.out, cur, nt, pressure, d, ys, extra, args.vel_noise_ratio)

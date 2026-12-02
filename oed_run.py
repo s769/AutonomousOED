@@ -73,7 +73,10 @@ import subprocess
 import sys
 
 REPO = os.path.dirname(os.path.abspath(__file__))
-FILES = "/pscratch/sd/s/skw/CDS_SHARED/mw-mesh-420s/files"
+sys.path.append(REPO)
+import aoed_paths  # noqa: E402  (data locations; AOED_DATA_ROOT redirects them)
+
+FILES = aoed_paths.FILES
 NT_FULL = 420
 STAGES = ("build", "select", "evaluate")
 OBJECTIVE = {("D", False): "doptimal", ("D", True): "qoi", ("A", True): "aqoi", ("A", False): "aoptimal"}
@@ -101,7 +104,7 @@ DEFAULTS = {
     "evaluate": {"uniform_baseline": True},
     "paths": {
         "files": FILES,
-        "out": FILES + "/lagr_oed",
+        "out": aoed_paths.OUT,
         # Correct Eulerian K for OED. K_prior_4_2d.h5 is corrupted and must not be used.
         "k_eulerian_2d": FILES + "/K_prior_4_2d_rebuilt.h5",
         "b_eulerian_2d": FILES + "/GFqs_prior_4_2d.h5",
@@ -109,7 +112,8 @@ DEFAULTS = {
         "m": None,  # standard A-optimal M = G G^* file; default <out>/M_<tag>_2d.h5
         "designs": None,  # design (checkpoint) directory; default <out>/designs
         "gamma_q": FILES + "/Kq_prior_4.h5",  # Gamma_q (flat), used by select_velocity.py for goal-oriented D
-        "conda_prefix": "/global/common/software/m4767/srvenkat/conda/envs/h5torch-mpi-cu13",
+        "conda_prefix": os.environ.get("AOED_CONDA_PREFIX",
+                                       "/global/common/software/m4767/srvenkat/conda/envs/h5torch-mpi-cu13"),
     },
     "slurm": {
         "account_gpu": "m5080_g", "account_cpu": "m5080",

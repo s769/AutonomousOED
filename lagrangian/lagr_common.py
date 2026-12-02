@@ -16,19 +16,25 @@ Conventions (all verified numerically against existing Cascadia files, 2026-11-2
 * Prior is white in time: cov(velocity_j(t), velocity_j'(t')) = Gamma_red[j,j'] * delta_tt'.
 """
 import multiprocessing as mp
+import os as _os
+import sys as _sys
+
+_sys.path.append(_os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
+import aoed_paths  # noqa: E402  (data locations; AOED_DATA_ROOT redirects them)
 
 import numpy as np
 import h5py
 
 RHO = 1025.0
 GRAV = 9.80665e-6
-FILES = "/pscratch/sd/s/skw/CDS_SHARED/mw-mesh-420s/files"
-CFS = "/global/cfs/cdirs/m5080/cascadia/mw-mesh-420s/files"
-OUT = FILES + "/lagr_oed"
-IDX600 = "/global/homes/s/srvenkat/mesh_generation/casc_600_sensors_param_idx.txt"
-IDX175 = "/global/homes/s/srvenkat/mesh_generation/casc_175_sensors_param_idx.txt"
-POS175 = "/global/homes/s/srvenkat/mesh_generation/subsample_idx_175.csv"
-COORDS600 = "/global/homes/s/srvenkat/mesh_generation/mw-mesh-300m-sens-12x50-latlon.csv"
+FILES = aoed_paths.FILES
+CFS = aoed_paths.CFS
+OUT = aoed_paths.OUT
+MESH = aoed_paths.MESH
+IDX600 = aoed_paths.MESH + "/casc_600_sensors_param_idx.txt"
+IDX175 = aoed_paths.MESH + "/casc_175_sensors_param_idx.txt"
+POS175 = aoed_paths.MESH + "/subsample_idx_175.csv"
+COORDS600 = aoed_paths.MESH + "/mw-mesh-300m-sens-12x50-latlon.csv"
 
 
 def rho_g(deltat=1.0):

@@ -15,8 +15,11 @@ the reference designs in --old-dir (same file names <objective>_<tag>.txt):
     python compare_alpha.py --new-dir <alpha0154>/designs --old-dir <lagr_oed>/designs \
         --xeval-new <alpha0154>/xeval --xeval-old <lagr_oed>/xeval --out alpha_compare.json
 """
-import argparse, glob, json, os
+import argparse, glob, json, os, sys
 import numpy as np
+
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import aoed_paths  # noqa: E402  (data locations; AOED_DATA_ROOT redirects them)
 
 TAGS = [f"{p}_nt{nt}_VP" for p in ("eul", "lag") for nt in (420, 256)]
 OBJS = ["doptimal", "qoi", "aqoi", "aoptimal"]
@@ -65,7 +68,7 @@ def main(argv=None):
     ap.add_argument("--xeval-old", default=None)
     ap.add_argument("--ref-prefix", default="a1_", help="name prefix of the reference designs in --xeval-new")
     ap.add_argument("--sizes", type=int, nargs="*", default=[25, 50, 100, 175])
-    ap.add_argument("--coords", default="/global/homes/s/srvenkat/mesh_generation/mw-mesh-300m-sens-12x50-latlon.csv")
+    ap.add_argument("--coords", default=aoed_paths.MESH + "/mw-mesh-300m-sens-12x50-latlon.csv")
     ap.add_argument("--out", required=True)
     args = ap.parse_args(argv)
     dist = km_matrix(args.coords) if os.path.exists(args.coords) else None

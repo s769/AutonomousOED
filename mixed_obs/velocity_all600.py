@@ -11,6 +11,11 @@ K_vv = A (x) I_nt with A = I + s Gamma_red (600 x 600) and
 
 Writes a run_study-style branch file (<out>/B0__all600V.json/.npz) so that param_error.py and the
 tables treat it like any other design.
+
+--vel-noise-ratio alpha (noise blockdiag(I, alpha I), as run_study.py / eval_sets.py): CascadiaOps whitens the
+velocity rows (Gamma_red / alpha, aq and the velocity data x alpha^-1/2, the noisy data file matching alpha), so
+the formulas above hold unchanged in whitened form; alpha is recorded in the branch JSON for param_error.py.
+alpha = 1 (default) is the previous behaviour.
 """
 import argparse
 import json
@@ -32,9 +37,15 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--s", type=float, default=1e4)
     ap.add_argument("--setup", default=None, help="label (velocity-only does not depend on the pressure type)")
+    ap.add_argument("--vel-noise-ratio", type=float, default=1.0,
+                    help="velocity / pressure noise variance ratio alpha (whitened velocity rows; default 1)")
     a = ap.parse_args()
     s, nt = a.s, a.nt
-    ops = co.CascadiaOps("eul", nt, s=s, device="cpu")
+    if not a.vel_noise_ratio > 0:
+        ap.error("--vel-noise-ratio must be positive")
+    # the noisy velocity file of alpha != 1 is stored per pressure type: take it from the setup label
+    pressure = "lag" if (a.setup or "").startswith("lag") else "eul"
+    ops = co.CascadiaOps(pressure, nt, s=s, device="cpu", vel_noise_ratio=a.vel_noise_ratio)
     gam = ops.gamma.numpy()
     aq = ops.aq.numpy()  # (nq, N, 420)
     nq = aq.shape[0]
@@ -69,7 +80,7 @@ def main():
         rec[f"qerr_{name}"] = float(np.linalg.norm(qt - q) / np.linalg.norm(qt))
     os.makedirs(a.out, exist_ok=True)
     out = {"setup": a.setup or f"vel_nt{nt}", "group": "B0", "branch": {"name": "all600V"}, "n_forced": 0, "s": s,
-           "nt": nt, "pressure": "none", "steps": [rec], "prefixes": [N]}
+           "nt": nt, "pressure": "none", "steps": [rec], "prefixes": [N], "vel_noise_ratio": a.vel_noise_ratio}
     json.dump(out, open(f"{a.out}/B0__all600V.json", "w"), indent=0)
     np.savez(f"{a.out}/B0__all600V.npz", picks=np.arange(N, 2 * N), prefixes=np.array([N]),
              **{f"y_{N}": y.reshape(N * nt, 2)})

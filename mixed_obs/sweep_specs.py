@@ -23,11 +23,15 @@ sensor i = i, velocity at sensor j = 600 + j.
 import argparse
 import json
 import os
+import sys
 
 import numpy as np
 
 N = 600
-O = "/pscratch/sd/s/skw/CDS_SHARED/mw-mesh-420s/files/lagr_oed"
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import aoed_paths  # noqa: E402  (data locations; AOED_DATA_ROOT redirects them)
+
+O = aoed_paths.OUT
 WINDOWS = [30, 60, 90, 120, 150, 180, 210, 256, 300, 360, 420]
 KS = [1, 2, 5, 10, 25, 50, 75, 100, 125, 150, 175]
 OBJS = ("doptimal", "qoi", "aqoi", "aoptimal")
@@ -72,10 +76,10 @@ def loss_draws(rs=R_LOSS, n=N_DRAWS, base_size=BUDGET, seed=SEED_LOSS):
 
 
 # ---------------------------------------------------------------------------------------------
-def window_designs(p, designs):
+def window_designs(p, designs, objs=("aqoi", "doptimal")):
     out = []
     nets = {"adhoc175": (order("uniform175", designs),) * 2}
-    for o in ("aqoi", "doptimal"):
+    for o in objs:
         for sel in (420, 256):
             nets[f"{o}{sel}"] = (order(f"{o}_{p}_nt{sel}", designs), order(f"{o}_{p}_nt{sel}_VP", designs))
     nets["all600"] = (list(range(N)),) * 2
@@ -124,10 +128,12 @@ def random_designs(tag, subsets):
                    meta={"study": "random", "tag": tag, "subset": i}) for i, S in enumerate(subsets)]
 
 
-def loss_designs(tag, designs, draws):
+def loss_designs(tag, designs, draws, objs=("aqoi", "doptimal"), adhoc_rank=None):
+    """adhoc_rank: optional sensor order of the ad hoc set, most important first (leave-one-out ranking,
+    loo_ranking()); it adds the top-r removals for the ad hoc base (kind "top")."""
     setup, pv = setup_of(tag)
     bases = {"adhoc175": order("uniform175", designs)}
-    for o in ("aqoi", "doptimal"):
+    for o in objs:
         bases[o] = order(f"{o}_{tag}", designs)
     out = []
     for bname, S in bases.items():
@@ -146,7 +152,10 @@ def loss_designs(tag, designs, draws):
                                 "seq": list(S), "vcond": sorted(keep), "record": "last",
                                 "meta": {**m0, "kind": "vfail_random", "r": r, "draw": j}})
         if bname == "adhoc175":
-            continue  # top-r for the ad hoc set needs a ranking (leave-one-out), handled separately
+            if adhoc_rank is None:
+                continue  # top-r for the ad hoc set needs a ranking (leave-one-out): loo_designs / loo_ranking
+            S = [int(c) for c in adhoc_rank]
+            assert sorted(S) == sorted(Ss.tolist()), "ranking must be a permutation of the ad hoc set"
         if not pv:  # one sequence in reverse greedy order gives every top-r removal
             out.append({"name": f"l_{tag}_{bname}_top", "group": "loss", "setup": setup, "seq": S[::-1],
                         "record": [len(S) - r for r in R_LOSS], "meta": {**m0, "kind": "top", "r": list(R_LOSS)}})
@@ -160,11 +169,50 @@ def loss_designs(tag, designs, draws):
     return out
 
 
+def loo_designs(tag, designs):
+    """Leave-one-out designs of the ad hoc 175 set: one design per sensor, without that sensor (PV setups:
+    pressure and velocity of the sensor both removed).  Their values against the intact set give the
+    ranking used for the ad hoc top-r removals (loo_ranking)."""
+    setup, pv = setup_of(tag)
+    S = order("uniform175", designs)
+    return [design(f"lo_{tag}_adhoc175_{i:03d}", "loo", setup, [c for c in S if c != i], pv, record="last",
+                   meta={"study": "loo", "tag": tag, "base": "adhoc175", "removed": int(i)}) for i in sorted(S)]
+
+
+def loo_ranking(rows, tag, metric="aqoi"):
+    """Sensors of the ad hoc set ordered by the loss of ``metric`` when each is removed alone (largest loss
+    first; ties by sensor id).  rows: eval_sets results (dicts with name, meta, records) of loo_designs(tag)."""
+    vals = {}
+    for r in rows:
+        m = r.get("meta", {})
+        if m.get("study") == "loo" and m.get("tag") == tag:
+            vals[int(m["removed"])] = float(r["records"][-1][metric])
+    if not vals:
+        raise ValueError(f"no leave-one-out results for {tag}")
+    # doptimal / aqoi / qoi: larger is better, so the most important sensor leaves the smallest value
+    return [i for i, _ in sorted(vals.items(), key=lambda kv: (kv[1], kv[0]))]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
     ap.add_argument("--designs", default=O + "/designs")
+    ap.add_argument("--objs", default="aqoi,doptimal",
+                    help="greedy designs used as window networks and sensor-loss bases (comma list; the original "
+                         "study used aqoi,doptimal; frontier/ adds qoi,aoptimal)")
+    ap.add_argument("--loo", action="store_true", help="also write loo_<tag>.json (leave-one-out of the ad hoc set)")
+    ap.add_argument("--loo-results", default=None,
+                    help="directory with the eval_sets results of the loo specs: adds the ad hoc top-r removals "
+                         "(ranked by --loo-metric) to the loss specs")
+    ap.add_argument("--loo-metric", default="aqoi", choices=("aqoi", "doptimal", "qoi"))
     a = ap.parse_args()
+    objs = tuple(a.objs.split(","))
+    loo_rows = None
+    if a.loo_results:
+        import glob
+
+        loo_rows = [json.loads(line) for f in sorted(glob.glob(f"{a.loo_results}/results_g*.jsonl"))
+                    for line in open(f) if line.strip()]
     sp = a.out + "/specs"
     os.makedirs(sp, exist_ok=True)
     idx = a.out + "/index"
@@ -175,7 +223,7 @@ def main():
         print(name, len(ds))
 
     for p in ("eul", "lag"):
-        ds = window_designs(p, a.designs)
+        ds = window_designs(p, a.designs, objs)
         dump(f"window_{p}_all600", None, [d for d in ds if d["meta"]["network"] == "all600"])
         for T in WINDOWS:
             dump(f"window_{p}_T{T}", None, [d for d in ds if d["meta"]["network"] != "all600" and d["meta"]["T"] == T])
@@ -193,7 +241,10 @@ def main():
     for tag in TAGS:
         dump(f"k_{tag}", None, k_designs(tag, a.designs))
         dump(f"random_{tag}", None, random_designs(tag, subsets))
-        ld = loss_designs(tag, a.designs, draws)  # draws 0-9 (+ top, r = 0) first, 10-19 in a second file
+        rank = loo_ranking(loo_rows, tag, a.loo_metric) if loo_rows is not None else None
+        ld = loss_designs(tag, a.designs, draws, objs, adhoc_rank=rank)  # draws 0-9 (+ top, r = 0) first, 10-19 in a second file
+        if a.loo:
+            dump(f"loo_{tag}", None, loo_designs(tag, a.designs))
         dump(f"loss_{tag}", None, [d for d in ld if d["meta"].get("draw", 0) < N_DRAWS // 2])
         dump(f"loss2_{tag}", None, [d for d in ld if d["meta"].get("draw", 0) >= N_DRAWS // 2])
         if tag.endswith("nt420"):

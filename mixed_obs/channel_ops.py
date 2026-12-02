@@ -12,6 +12,7 @@ Cascadia); everything that involves a velocity channel is built from the lag ten
 (lagrangian/VELOCITY_SCHUR.md).  Everything is returned as fp64 torch tensors on ``device``.
 """
 import os
+import sys
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -179,9 +180,12 @@ class DenseOps(StructuredOps):
 # ---------------------------------------------------------------------------------------------
 # Cascadia (600 candidates, AutInv flat fp64 files)
 # ---------------------------------------------------------------------------------------------
-FILES = "/pscratch/sd/s/skw/CDS_SHARED/mw-mesh-420s/files"
-CFS = "/global/cfs/cdirs/m5080/cascadia/mw-mesh-420s/files"
-OUT = FILES + "/lagr_oed"
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import aoed_paths  # noqa: E402  (data locations; AOED_DATA_ROOT redirects them)
+
+FILES = aoed_paths.FILES
+CFS = aoed_paths.CFS
+OUT = aoed_paths.OUT
 MAIN = FILES + "/acoustic-elastic-coupled-mw"
 RHO_G = 1025.0 * 9.80665e-6
 NT_FULL = 420
@@ -245,7 +249,7 @@ class CascadiaOps(StructuredOps):
     vectors used by the AutInv design inversions."""
 
     def __init__(self, pressure, nt, s=1e4, device="cpu", need_q=True, threads=16, vel_noise_ratio=1.0,
-                 vel_noisy=None):
+                 vel_noisy=None, p_noisy=None):
         import h5py
 
         self.pressure = pressure
@@ -271,6 +275,8 @@ class CascadiaOps(StructuredOps):
             q_true = _read_vec(MAIN + "/F_qm_true.h5") if os.path.exists(MAIN + "/F_qm_true.h5") else _read_vec(
                 CFS + "/acoustic-elastic-coupled-mw/F_qm_true.h5")
         P = cascadia_paths(pressure)
+        if p_noisy:  # another noise realisation of the pressure data (e.g. the paired-noise study)
+            P["p_noisy"] = p_noisy
         dp = np.stack([_read_vec(P["p_noisy"]), _read_vec(P["p_clean"])], axis=-1).reshape(n, NT_FULL, 2)
         vel_noisy = vel_noisy or velocity_noisy_path(pressure, vel_noise_ratio)
         dv = np.stack([_read_vec(vel_noisy), _read_vec(MAIN + "/aug_obs_vec.h5")], axis=-1).reshape(n, NT_FULL, 2)

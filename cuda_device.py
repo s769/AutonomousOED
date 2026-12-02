@@ -46,12 +46,21 @@ def _candidate_device_ids(local_rank: int, device_count: int) -> list[int]:
             seen.add(device_id)
             candidates.append(device_id)
 
-    visible_raw = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
-    visible_list = (
-        [int(part) for part in visible_raw.split(",") if part.strip() != ""]
-        if visible_raw
-        else None
-    )
+    # ROCm (e.g. Frontier, srun --gpus-per-task=1 --gpu-bind=closest) restricts a task with
+    # ROCR_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES instead; the runtime renumbers from 0 either way.
+    visible_raw = ""
+    for key in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES"):
+        visible_raw = os.environ.get(key, "").strip()
+        if visible_raw:
+            break
+    parts = [part.strip() for part in visible_raw.split(",") if part.strip() != ""]
+    if len(parts) == 1:
+        add(0)
+        return candidates
+    try:
+        visible_list = [int(part) for part in parts] if parts else None
+    except ValueError:  # UUIDs: no physical-id mapping possible
+        visible_list = None
 
     if visible_list is not None and len(visible_list) == 1:
         add(0)

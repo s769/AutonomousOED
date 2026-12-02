@@ -28,8 +28,8 @@ import h5py
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import select_velocity as sv  # noqa: E402
 
-FILES = "/pscratch/sd/s/skw/CDS_SHARED/mw-mesh-420s/files"
-OUT = FILES + "/lagr_oed"
+FILES = sv.FILES
+OUT = sv.OUT
 TAGS = [f"{p}_nt{nt}{v}" for p in ("eul", "lag") for nt in (420, 256) for v in ("", "_VP")]
 OBJS = ["doptimal", "qoi", "aqoi", "aoptimal", "adisp", "ahist"]
 M_PREFIX = {"aoptimal": "M", "adisp": "M_disp", "ahist": "M_hist"}
@@ -174,7 +174,7 @@ for ci, (tag, obj) in enumerate(combos):
     dtype = torch.float32  # fp32 storage; select_velocity does the sensitive arithmetic in fp64
     vel = None
     if paired:
-        vel = dict(a=sv._load_npz(OUT + "/../a_tensor_600_sensors.npz", "a_tensor"),
+        vel = dict(a=sv._load_npz(FILES + "/a_tensor_600_sensors.npz", "a_tensor"),
                    gamma=sv._load_npz(OUT + "/gamma_red_600_sensors.npz", "gamma"), lagrangian=lag, rho_g=sv.RHO_G,
                    noise_ratio=args.vel_noise_ratio)
         if goal:

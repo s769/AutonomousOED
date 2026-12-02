@@ -17,7 +17,7 @@ import lagr_common as lc
 ap = argparse.ArgumentParser()
 ap.add_argument("--in", dest="inp", default=lc.OUT + "/matrix32_compare.json")
 ap.add_argument("--out", default=lc.OUT + "/matrix32_report.html")
-ap.add_argument("--qoi-coords", default="/global/homes/s/srvenkat/mesh_generation/mw-mesh-300m-qoi-21-latlon.csv")
+ap.add_argument("--qoi-coords", default=lc.MESH + "/mw-mesh-300m-qoi-21-latlon.csv")
 args = ap.parse_args()
 
 z = json.load(open(args.inp))
