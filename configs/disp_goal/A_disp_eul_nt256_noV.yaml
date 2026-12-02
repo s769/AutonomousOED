@@ -1,0 +1,10 @@
+# A_disp_eul_nt256_noV: final-displacement A-optimal (adisp), eulerian pressure, 256 s observation window, pressure only
+criterion: A
+goal_oriented: false
+target: displacement
+pressure: eulerian
+obs_window_steps: 256
+velocity:
+  paired: false
+budget: 175
+r_sq: 1.0e4

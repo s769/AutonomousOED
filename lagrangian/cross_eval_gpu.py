@@ -12,7 +12,10 @@ combinations with index % ntasks == its rank.
 Output: <out-dir>/xeval_<tag>_<objective>.json = {tag, objective, ks, values: {design: {k: value}}}.
 With --shard designs the work is dealt out per design instead (use it when few combinations are left);
 run the script once more with --merge afterwards.
-Derived fractions are added where they have a prior reference: goal A -> qvar = 1 - s f / tr(Gamma_q).
+Derived fractions are added where they have a prior reference: goal A -> qvar = 1 - s f / tr(Gamma_q);
+adisp / ahist (final-displacement / displacement-history A, M_disp_<tag> / M_hist_<tag>, DISP_GOAL.md) ->
+dvar = 1 - s f / tr(prior), the expected posterior over prior variance of the displacement (history);
+prior traces from disp_prior_4_UQ.h5 (Nt diag Gamma~), times (Nt + 1) / 2 for the history.
 --vel-noise-ratio alpha evaluates the _VP setups with velocity noise variance alpha times the pressure noise
 variance (noise blockdiag(I, alpha I); see select_velocity.Problem.set_velocity_tensors); use a separate
 --out-dir per alpha.  --design NAME=PATH adds designs beyond <designs-dir>/<objective>_<tag>.txt.
@@ -28,14 +31,16 @@ import select_velocity as sv  # noqa: E402
 FILES = "/pscratch/sd/s/skw/CDS_SHARED/mw-mesh-420s/files"
 OUT = FILES + "/lagr_oed"
 TAGS = [f"{p}_nt{nt}{v}" for p in ("eul", "lag") for nt in (420, 256) for v in ("", "_VP")]
-OBJS = ["doptimal", "qoi", "aqoi", "aoptimal"]
+OBJS = ["doptimal", "qoi", "aqoi", "aoptimal", "adisp", "ahist"]
+M_PREFIX = {"aoptimal": "M", "adisp": "M_disp", "ahist": "M_hist"}
+NT_PARAM = 420
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--designs-dir", default=OUT + "/designs")
 ap.add_argument("--out-dir", default=OUT + "/xeval")
 ap.add_argument("--ks", type=int, nargs="*", default=[25, 50, 100, 175])
 ap.add_argument("--tags", nargs="*", default=TAGS)
-ap.add_argument("--objectives", nargs="*", default=OBJS)
+ap.add_argument("--objectives", nargs="*", default=OBJS[:4])
 ap.add_argument("--r-sq", type=float, default=1e4)
 ap.add_argument("--redo", action="store_true")
 ap.add_argument("--shard", choices=("combos", "designs"), default="combos",
@@ -109,6 +114,11 @@ with h5py.File(FILES + "/Kq_prior_4.h5", "r") as h:
     gq = h["mat"][:]
 nqt = int(round(np.sqrt(gq.size)))
 tr_gq = float(np.trace(gq.reshape(nqt, nqt)))
+tr_disp = None
+if any(o in ("adisp", "ahist") for o in args.objectives):
+    with h5py.File(FILES + "/disp_prior_4_UQ.h5", "r") as h:
+        tr_disp = float(h["vec"][:].sum())  # tr(D^* Gamma~ D) = Nt tr(Gamma~_space)
+TR_PRIOR = {"adisp": tr_disp, "ahist": None if tr_disp is None else tr_disp * (NT_PARAM + 1) / 2}
 
 
 def files(tag):
@@ -118,7 +128,7 @@ def files(tag):
     native = eul and nt == 420
     k = FILES + "/K_prior_4_2d_rebuilt.h5" if native else f"{OUT}/K_{base}_2d.h5"
     b = FILES + "/GFqs_prior_4_2d.h5" if native else f"{OUT}/B_{base}.h5"
-    return k, b, f"{OUT}/M_{base}_2d.h5", (not eul), paired
+    return k, b, {o: f"{OUT}/{p}_{base}_2d.h5" for o, p in M_PREFIX.items()}, (not eul), paired
 
 
 def paired_tag(tag):
@@ -128,6 +138,10 @@ def paired_tag(tag):
 def finish(res):
     if res["objective"] == "aqoi":
         res["qvar"] = {n: {k: 1.0 - s * v / tr_gq for k, v in d.items()} for n, d in res["values"].items()}
+    if res["objective"] in TR_PRIOR and TR_PRIOR[res["objective"]]:
+        tp = TR_PRIOR[res["objective"]]
+        res["dvar"] = {n: {k: 1.0 - s * v / tp for k, v in d.items()} for n, d in res["values"].items()}
+        res["prior_trace"] = tp
     return res
 
 
@@ -155,7 +169,8 @@ for ci, (tag, obj) in enumerate(combos):
         if not by_design:  # a part file holds only what its task computes itself
             res = prev
     kf, bf, mf, lag, paired = files(tag)
-    goal, stda = obj in ("qoi", "aqoi"), obj == "aoptimal"
+    goal, stda = obj in ("qoi", "aqoi"), obj in sv.STDA_WEIGHT
+    mf = mf.get(obj)
     dtype = torch.float32  # fp32 storage; select_velocity does the sensitive arithmetic in fp64
     vel = None
     if paired:
@@ -170,6 +185,8 @@ for ci, (tag, obj) in enumerate(combos):
 
     def make_problem():  # a problem object remembers the sensors registered on it: one per design
         prob = sv.H5Problem(kf, s, 0, 0, dev, dtype, b_path=bf, m_path=mf, need_b=goal, need_m=stda)
+        if stda:
+            sv.check_m_weight(prob.dm.attrs, obj, mf, NT_PARAM)
         if obj == "qoi":
             prob.Gq = torch.as_tensor(gq.reshape(nqt, nqt), dtype=torch.float64, device=dev)
         if vel is not None:
@@ -192,7 +209,7 @@ for ci, (tag, obj) in enumerate(combos):
             # exact capacity (growth by doubling would overshoot to 256 sensors); paired standard A keeps
             # Kt in host memory, as the selection does
             state = sv.GreedyState(prob, obj, "paired" if paired else "none", dtype, capacity=max(todo),
-                                   kt_host=stda and paired)
+                                   kt_host=stda and paired, param_steps=NT_PARAM)
             pos = 0
             for k in todo:
                 for c in S[pos:k]:

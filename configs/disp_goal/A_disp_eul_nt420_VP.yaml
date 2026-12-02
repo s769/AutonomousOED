@@ -1,0 +1,11 @@
+# A_disp_eul_nt420_VP: final-displacement A-optimal (adisp), eulerian pressure, 420 s observation window, pressure + velocity at every sensor, velocity noise ratio 0.0154
+criterion: A
+goal_oriented: false
+target: displacement
+pressure: eulerian
+obs_window_steps: null
+velocity:
+  paired: true
+  noise_ratio: 0.0154
+budget: 175
+r_sq: 1.0e4

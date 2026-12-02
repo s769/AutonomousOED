@@ -1,0 +1,10 @@
+# A_hist_lag_nt420_noV: displacement-history A-optimal (ahist), lagrangian pressure, 420 s observation window, pressure only
+criterion: A
+goal_oriented: false
+target: history
+pressure: lagrangian
+obs_window_steps: null
+velocity:
+  paired: false
+budget: 175
+r_sq: 1.0e4

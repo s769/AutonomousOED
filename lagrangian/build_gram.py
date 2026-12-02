@@ -214,7 +214,9 @@ def diag_cumsum_np(G):
 # --------------------------------------------------------------------------------------------
 # output file with pre-allocated chunks
 # --------------------------------------------------------------------------------------------
-def create_output(path, ns, nt, dset="M_matrix", attrs=None, stripe=32):
+def create_output(path, ns, nt, dset="M_matrix", attrs=None, stripe=32, dtype="f8"):
+    """Pre-allocated (nt, nt) chunks, fp64 (dtype "f8", default) or fp32 ("f4"); returns their byte offsets."""
+    item = {"f8": 8, "f4": 4}[dtype]
     offs_path = path + ".chunk_offsets.npy"
     if os.path.exists(path) and os.path.exists(offs_path):
         log("exists:", path)
@@ -230,7 +232,7 @@ def create_output(path, ns, nt, dset="M_matrix", attrs=None, stripe=32):
         dcpl.set_alloc_time(h5py.h5d.ALLOC_TIME_EARLY)
         dcpl.set_fill_time(h5py.h5d.FILL_TIME_NEVER)
         space = h5py.h5s.create_simple((n, n))
-        dsid = h5py.h5d.create(h.id, dset.encode(), h5py.h5t.IEEE_F64LE, space, dcpl=dcpl)
+        dsid = h5py.h5d.create(h.id, dset.encode(), h5py.h5t.IEEE_F64LE if item == 8 else h5py.h5t.IEEE_F32LE, space, dcpl=dcpl)
         d = h[dset]
         d.attrs.update(dict(n_obs=ns, obs_steps=nt, reindex=1, factorized=0, prior_scale=1.0, noise_added=0))
         if attrs:
@@ -239,7 +241,7 @@ def create_output(path, ns, nt, dset="M_matrix", attrs=None, stripe=32):
 
         def cb(info):
             r, c = info.chunk_offset
-            assert info.size == nt * nt * 8 and info.filter_mask == 0
+            assert info.size == nt * nt * item and info.filter_mask == 0
             offs[r // nt, c // nt] = info.byte_offset
 
         dsid.chunk_iter(cb)

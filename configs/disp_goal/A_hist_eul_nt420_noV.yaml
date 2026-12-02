@@ -1,0 +1,10 @@
+# A_hist_eul_nt420_noV: displacement-history A-optimal (ahist), eulerian pressure, 420 s observation window, pressure only
+criterion: A
+goal_oriented: false
+target: history
+pressure: eulerian
+obs_window_steps: null
+velocity:
+  paired: false
+budget: 175
+r_sq: 1.0e4

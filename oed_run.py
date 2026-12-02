@@ -5,6 +5,14 @@ A single YAML/JSON config says what experiment to run:
 
     criterion:        D | A                      (D-optimal or A-optimal)
     goal_oriented:    true | false               (QoI-targeted, or standard parameter-space)
+    target:           parameter | displacement | history
+                                                 (criterion A, goal_oriented false only: the
+                                                  parameter-space quantity whose posterior trace is
+                                                  minimised -- the space-time parameter (aoptimal),
+                                                  the final seafloor displacement D^* m (adisp) or the
+                                                  displacement history C m (ahist); M files
+                                                  M_<tag>, M_disp_<tag>, M_hist_<tag>;
+                                                  lagrangian/DISP_GOAL.md)
     pressure:         eulerian | lagrangian      (pressure observation type)
     obs_window_steps: null | N                   (N < 420: observe N steps, predict the full
                                                   420-step QoI window = forward prediction)
@@ -69,11 +77,15 @@ FILES = "/pscratch/sd/s/skw/CDS_SHARED/mw-mesh-420s/files"
 NT_FULL = 420
 STAGES = ("build", "select", "evaluate")
 OBJECTIVE = {("D", False): "doptimal", ("D", True): "qoi", ("A", True): "aqoi", ("A", False): "aoptimal"}
+# parameter-space A objectives by target, and the prefix of their M file (M = G W G^*)
+TARGET_OBJECTIVE = {"parameter": "aoptimal", "displacement": "adisp", "history": "ahist"}
+M_PREFIX = {"aoptimal": "M", "adisp": "M_disp", "ahist": "M_hist"}
 
 DEFAULTS = {
     "name": None,
     "criterion": "D",
     "goal_oriented": False,
+    "target": "parameter",
     "pressure": "eulerian",
     "obs_window_steps": None,
     "velocity": {"paired": False, "paired_method": "schur", "kt_host": "auto", "channels": 0, "order_file": None,
@@ -159,7 +171,14 @@ def resolve(user_cfg, exists=os.path.exists):
         raise ConfigError("precision must be single or double")
     goal = bool(cfg["goal_oriented"])
     objective = OBJECTIVE[(crit, goal)]
-    precision = cfg["precision_standard_a"] if objective == "aoptimal" else cfg["precision"]
+    if cfg["target"] not in TARGET_OBJECTIVE:
+        raise ConfigError(f"target must be one of {sorted(TARGET_OBJECTIVE)}")
+    if cfg["target"] != "parameter":
+        if objective != "aoptimal":
+            raise ConfigError("target displacement / history needs criterion A with goal_oriented false")
+        objective = TARGET_OBJECTIVE[cfg["target"]]
+    stda = objective in M_PREFIX  # tr(K^-1 M) objectives, select_velocity.py with an M file
+    precision = cfg["precision_standard_a"] if stda else cfg["precision"]
     eul = cfg["pressure"] == "eulerian"
     nt = int(cfg["obs_window_steps"] or NT_FULL)
     if not 0 < nt <= NT_FULL:
@@ -192,7 +211,7 @@ def resolve(user_cfg, exists=os.path.exists):
     blocks = paired and vc["paired_method"] == "blocks"  # naive 2*nt-row candidate blocks (*_VP files)
     block = nt * (2 if blocks else 1)  # rows per candidate in the files and in the retained factor
     # select_velocity.py: paired velocity on the pressure-only files, and exact standard A
-    use_sv = (paired and not blocks) or objective == "aoptimal"
+    use_sv = (paired and not blocks) or stda
     try:
         noise_ratio = float(vc["noise_ratio"])
     except (TypeError, ValueError):
@@ -201,7 +220,7 @@ def resolve(user_cfg, exists=os.path.exists):
         raise ConfigError("velocity.noise_ratio must be a positive number")
     if noise_ratio != 1.0 and not (paired and not blocks):
         raise ConfigError("velocity.noise_ratio != 1 is implemented for velocity.paired with paired_method: schur only")
-    if objective == "aoptimal" and blocks:
+    if stda and blocks:
         raise ConfigError("standard A-optimal with paired velocity needs velocity.paired_method: schur "
                           "(there is no paired M file)")
 
@@ -216,13 +235,13 @@ def resolve(user_cfg, exists=os.path.exists):
     else:
         K, B = f"{out}/K_{in_tag}_2d.h5", f"{out}/B_{in_tag}.h5"
         Ainv = f"{out}/Ainv_{in_tag}.h5" if conditioned else P["a_inv"]
-    M = P["m"] or f"{out}/M_{in_tag}_2d.h5"
+    M = P["m"] or f"{out}/{M_PREFIX.get(objective, 'M')}_{in_tag}_2d.h5"
     if "K_prior_4_2d.h5" in os.path.basename(K):
         raise ConfigError("K_prior_4_2d.h5 is corrupted; use K_prior_4_2d_rebuilt.h5")
     if objective == "qoi" and not conditioned and not use_sv and float(cfg["r_sq"]) != 1.0e4:
         raise ConfigError("the stock A_inv file is (1e4 Gamma_q)^{-1}; goal-oriented D needs r_sq = 1e4 "
                           "(or a velocity-conditioned build, which writes its own A_inv)")
-    if objective == "aoptimal" and conditioned:
+    if stda and conditioned:
         raise ConfigError("standard A-optimal with selection conditioned on a fixed velocity set is not "
                           "implemented; use velocity.paired or condition_selection: false")
 
@@ -243,9 +262,12 @@ def resolve(user_cfg, exists=os.path.exists):
     # M = G G^*: the primary Eulerian 420-step file comes from lagrangian/build_gram.py (a multi-GPU
     # job of its own); every other window / pressure type is derived from it on one CPU node.
     build_m, notes = None, []
-    if objective == "aoptimal" and not exists(M):
+    if stda and not exists(M):
         m_primary = f"{out}/M_eul_nt{NT_FULL}_2d.h5"
-        if P["m"] or M == m_primary:
+        if objective != "aoptimal":
+            notes.append(f"{M} is missing: build it with lagrangian/build_m_weighted.py (create, then run on "
+                         f"several nodes) from {m_primary}")
+        elif P["m"] or M == m_primary:
             notes.append(f"{M} is missing: build it with lagrangian/build_gram.py before the select stage")
         else:
             build_m = ["python", "build_m_inputs.py", "--src", m_primary, "--out", M, "--nt-obs", str(nt)]
@@ -267,7 +289,7 @@ def resolve(user_cfg, exists=os.path.exists):
             select += ["--h5_store_B", B, "--gamma_q", P["gamma_q"]]
         elif objective == "aqoi":
             select += ["--h5_store_B", B]
-        elif objective == "aoptimal":
+        elif stda:
             select += ["--h5_store_M", M]
     elif objective == "qoi":
         select += ["--h5_store_A_inv", Ainv, "--h5_store_B", B]
@@ -291,7 +313,7 @@ def resolve(user_cfg, exists=os.path.exists):
         scratch_gb = (1.0 + 6.5e-5 * n_rows) * bytes_ / 4
         rows_gb = n_rows * 8820 * bytes_ / 1e9
         fits = lambda gb: "gpu" if gb <= 38 else "gpu&hbm80g"  # a 40 GB A100 holds 42.9 GB (decimal)
-        if objective == "aoptimal" and paired:
+        if stda and paired:
             two, one = 2 * factor_gb + scratch_gb + 2.5, factor_gb + scratch_gb + 2.5
             if kt_host == "auto":  # host Kt only when it buys a smaller GPU class (or is needed to fit)
                 kt_host = fits(one) != fits(two) or two > 76
@@ -324,7 +346,7 @@ def resolve(user_cfg, exists=os.path.exists):
         "velocity_noise_ratio": noise_ratio if paired else None,
         "velocity_channels": vel, "selection_conditioned_on_velocity": conditioned,
         "native_eulerian_inputs": native, "input_tag": in_tag, "K": K, "B": B, "A_inv": Ainv,
-        "M": M if objective == "aoptimal" else None, "selector": select[0],
+        "M": M if stda else None, "selector": select[0],
         "block_rows": block, "budget": int(cfg["budget"]), "precision": precision, "kt_host": kt_host,
         "design": design,
         "eval_json": f"{out}/eval_{name}.json", "out": out,
