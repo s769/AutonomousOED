@@ -112,6 +112,8 @@ velocity rows. Tested against brute force with noise `blockdiag(I, alpha I)`.
   trees: an independent route) and, at k = 25, 50, 100, against `disp_UQ_by_count_1e4.h5`: agreement to
   5e-6 relative or better for all 20 pressure-only cases (both pressure types and windows) and to 7e-6
   for the 12 paired cases (velocity noise ratio 1, the ratio of those UQ runs), i.e. the velocity-
-  conditioned `W = 1 1^T` path is checked on the real operators too.  The written `M_disp` / `M_hist`
+  conditioned `W = 1 1^T` path is checked on the real operators too; the four paired `adisp` designs
+  selected at velocity noise ratio 0.0154 agree with the UQ of their own inversions (whitened `K_aug`,
+  `run_design_inversion.sh` with `VEL_NOISE_RATIO=0.0154`) to 4e-6.  The written `M_disp` / `M_hist`
   blocks equal an fp64 recomputation from `M_eul_nt420_2d.h5` (+ Lagrangian correction) to fp32
   rounding (6e-8) on sampled row strips.
