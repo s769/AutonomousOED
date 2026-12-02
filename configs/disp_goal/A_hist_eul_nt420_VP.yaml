@@ -1,0 +1,11 @@
+# A_hist_eul_nt420_VP: displacement-history A-optimal (ahist), eulerian pressure, 420 s observation window, pressure + velocity at every sensor, velocity noise ratio 0.0154
+criterion: A
+goal_oriented: false
+target: history
+pressure: eulerian
+obs_window_steps: null
+velocity:
+  paired: true
+  noise_ratio: 0.0154
+budget: 175
+r_sq: 1.0e4

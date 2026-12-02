@@ -36,6 +36,11 @@ Math: lagrangian/VELOCITY_SCHUR.md.  Summary of what is kept and what a candidat
   Standard A does its two solves and the product Mt X in fp64 arithmetic on the fp32-stored factor
   and Mt (products of stored entries are exact in fp64), so the big arrays stay single precision.
 
+  adisp / ahist (lagrangian/DISP_GOAL.md) are standard A for the final displacement D^* m and the
+  displacement history C m: tr(K^-1 G W G^*) with the temporal weight W = 1 1^T or C^T C instead of I,
+  an M file built for that weight (build_m_weighted.py) and the velocity blocks of M changed through
+  TimeWeight (P(x, y) -> T(x) W T(y)^T, T(y) -> T(y) W, Gamma2 (x) I -> Gamma2 (x) W).
+
   Nothing of size (2 k nt)^2 is formed and no solve with nqt right-hand sides is done per
   candidate.  --velocity none is the same code with nt-row blocks [p_c] and reproduces the
   objectives of select_sensors.py (doptimal, qoi, aqoi).
@@ -63,8 +68,15 @@ FILES = "/pscratch/sd/s/skw/CDS_SHARED/mw-mesh-420s/files"
 OUT = FILES + "/lagr_oed"
 RHO_G = 1025.0 * 9.80665e-6
 
-OBJECTIVES = ("doptimal", "qoi", "aqoi", "aoptimal")
-LABEL = {"doptimal": "D-optimal", "qoi": "goal-oriented D", "aqoi": "goal-oriented A", "aoptimal": "standard A"}
+OBJECTIVES = ("doptimal", "qoi", "aqoi", "aoptimal", "adisp", "ahist")
+LABEL = {"doptimal": "D-optimal", "qoi": "goal-oriented D", "aqoi": "goal-oriented A", "aoptimal": "standard A",
+         "adisp": "final-displacement A", "ahist": "displacement-history A"}
+# Parameter-space A objectives tr(K^-1 G W G^*) and their temporal weight W (lagrangian/DISP_GOAL.md):
+#   aoptimal  W = I         space-time parameter (seafloor velocity)        M   = G G^*
+#   adisp     W = 1 1^T     final displacement D^* m = sum_tau m(., tau)    M^d = G D D^* G^*
+#   ahist     W = C^T C     displacement history u(t) = sum_{tau<=t} m      M^h = G C^* C G^*
+STDA_WEIGHT = {"aoptimal": "identity", "adisp": "ones", "ahist": "hist"}
+PARAM_STEPS = 420  # parameter time steps of the Cascadia problem (rows of C for ahist)
 NEG_INF = float("-inf")
 
 
@@ -94,6 +106,82 @@ def diag_cumsum(x):
     z = TF.pad(z, (0, r)).view(*batch, r, w + 1)
     z.cumsum_(dim=-2)
     return z.view(*batch, r * (w + 1))[..., : r * w].view(*batch, r, w)[..., :c]
+
+
+def _xty(X, Y):
+    """X^T Y over the second-to-last axis (batched).  A contraction of length 1 is done as a broadcast
+    product: recent torch routes a batched outer product to a Triton kernel that it compiles at run time
+    (fails without a matching host compiler on the compute nodes)."""
+    if X.shape[-2] == 1:
+        return X.transpose(-1, -2) * Y
+    return X.transpose(-1, -2) @ Y
+
+
+class TimeWeight:
+    """Temporal weight W (nt x nt, parameter steps tau < nt) of a parameter-space A objective.
+
+    The parameter-space matrix of two observation rows with lag vectors x (pressure: the prior-smoothed
+    adjoint vector, lag-major) is  T(x) W T(y)^T  instead of the  T(x) T(y)^T = P(x, y)  of standard A,
+    and a velocity row (observes m(x_j, t)) contributes the unit vector e_t.  So every velocity-related
+    block of M changes as   P(x, y) -> T(x) W T(y)^T,   T(y) -> T(y) W,   Gamma2 (x) I -> Gamma2 (x) W.
+
+      identity  W = I                     P = diag_cumsum(x^T y)
+      ones      W = 1 1^T                 T(x) W T(y)^T = cx cy^T          (cx = cumsum of x)
+      hist      W = C^T C, C[t'', tau] = [tau <= t''], t'' < np_steps:  W[tau, tau'] = np - max(tau, tau')
+                T(x) W T(y)^T = np cx cy^T - cx Ey^T - Ex cy^T + P(cx, cy) shifted by (1, 1)
+                (Ex[t] = sum_{b<t} cx[b])
+    Everything is O(nt^2) per pair of lag vectors, like diag_cumsum."""
+
+    def __init__(self, kind, nt, np_steps=None, device="cpu"):
+        if kind not in ("identity", "ones", "hist"):
+            raise ValueError(f"unknown time weight {kind}")
+        if kind == "hist" and (np_steps is None or int(np_steps) < nt):
+            raise ValueError(f"the history weight needs param_steps >= nt = {nt} (got {np_steps})")
+        self.kind, self.nt = kind, int(nt)
+        self.np = float(np_steps) if np_steps is not None else float(nt)
+        f64 = dict(dtype=torch.float64, device=device)
+        tau = torch.arange(self.nt, **f64)
+        if kind == "identity":
+            self.W = torch.eye(self.nt, **f64)
+        elif kind == "ones":
+            self.W = torch.ones((self.nt, self.nt), **f64)
+        else:
+            self.W = self.np - torch.maximum(tau[:, None], tau[None, :])
+        self.trace = float(self.W.diagonal().sum())
+        self._tp = torch.arange(self.nt, device=device)
+
+    def pair(self, X, Y):
+        """sum_m T(X_m) W T(Y_m)^T for lag vectors X (..., m, nt), Y (..., m, nt) (batch broadcast): (..., nt, nt)."""
+        if self.kind == "identity":
+            return diag_cumsum(_xty(X, Y))
+        cX, cY = X.cumsum(-1), Y.cumsum(-1)
+        O = _xty(cX, cY)
+        if self.kind == "ones":
+            return O
+        EX, EY = cX.cumsum(-1) - cX, cY.cumsum(-1) - cY
+        out = self.np * O - _xty(cX, EY) - _xty(EX, cY)
+        out[..., 1:, 1:] += diag_cumsum(O)[..., :-1, :-1]
+        return out
+
+    def sym_pair(self, X, Y):
+        """pair(X, Y) + pair(Y, X); the identity weight keeps the original single diag_cumsum."""
+        if self.kind == "identity":
+            return diag_cumsum(_xty(X, Y) + _xty(Y, X))
+        return self.pair(X, Y) + self.pair(Y, X)
+
+    def tw(self, y):
+        """T(y) W for lag vectors y (..., nt): (..., nt, nt)."""
+        nt = self.nt
+        if self.kind == "identity":
+            return toeplitz(y, nt, nt)
+        cy = y.cumsum(-1)
+        if self.kind == "ones":
+            return cy[..., :, None].expand(*cy.shape, nt).clone()
+        # (T(y) W)[t, t'] = (np - t') cy[t] - sum_{b <= t - 1 - t'} cy[b]
+        icy = cy.cumsum(-1)
+        idx = self._tp[:, None] - 1 - self._tp[None, :]
+        ok = (idx >= 0).to(y.dtype)
+        return (self.np - self._tp.to(y.dtype))[None, :] * cy[..., :, None] - icy[..., idx.clamp(min=0)] * ok
 
 
 class PackedStore:
@@ -586,7 +674,7 @@ class GreedyState:
     """
 
     def __init__(self, prob, objective, velocity="paired", dtype=torch.float32, capacity=None,
-                 stda_arith="double", kt_host=False):
+                 stda_arith="double", kt_host=False, param_steps=None):
         if objective not in OBJECTIVES:
             raise ValueError(f"objective must be one of {OBJECTIVES}")
         if velocity not in ("none", "paired"):
@@ -595,7 +683,10 @@ class GreedyState:
         self.dev, self.dt, self.sd = prob.device, dtype, torch.float64
         self.s, self.rs = float(prob.s), math.sqrt(float(prob.s))
         self.nt, self.n = prob.nt, prob.n
-        self.goal, self.stda = objective in ("qoi", "aqoi"), objective == "aoptimal"
+        self.goal, self.stda = objective in ("qoi", "aqoi"), objective in STDA_WEIGHT
+        # temporal weight of the parameter-space A objectives (identity for standard A); prob.M must be the
+        # matching pressure-pressure matrix G W G^* (M_<tag>, M_disp_<tag>, M_hist_<tag>)
+        self.tw = TimeWeight(STDA_WEIGHT[objective], self.nt, param_steps, self.dev) if self.stda else None
         self.S = []
         z = lambda *shape, dt=self.sd: torch.zeros(shape, dtype=dt, device=self.dev)
         self.eye = torch.eye(self.nt, dtype=self.sd, device=self.dev)
@@ -747,8 +838,8 @@ class GreedyState:
             return self.logdet_gq - self.logdet_gp
         if self.obj == "aqoi":  # tr(Gq - Gq_post) / s
             return self.trWW / s + self.e0sq / s ** 2
-        g2 = nt * float(self.G2.diagonal().sum()) if self.paired else 0.0
-        return g2 + self._trace_kinv_m()  # tr(K_paired^-1 M_paired)
+        g2 = self.tw.trace * float(self.G2.diagonal().sum()) if self.paired else 0.0
+        return g2 + self._trace_kinv_m()  # tr(K_paired^-1 M_paired), velocity part tr(A^-1 Gamma2) tr(W)
 
     # -- one candidate ----------------------------------------------------------------------
     def _new_slices(self, c, rows_u, rows_idx, lam, lcc):
@@ -793,15 +884,19 @@ class GreedyState:
             Mcc = p.m_diag(c).to(sd)
             if self.paired:
                 w2c, g, gcc = self.w2[c], self.g_all[:, c], self.gcc_all[c]
-                Mcc = Mcc + diag_cumsum(ucr.T @ w2c + w2c.T @ ucr)
+                tw = self.tw
+                Mcc = Mcc + tw.sym_pair(ucr, w2c)
                 y_c = (p.a2[c, c] - lam @ self.u2[c]) / lcc - rs * (g @ ucr)
-                Ty = toeplitz(y_c, nt, nt)
-                M0 = torch.cat([torch.cat([Mcc, Ty], 1), torch.cat([Ty.T, gcc * eye], 1)], 0)
+                Ty = tw.tw(y_c)  # T(y_c) W
+                M0 = torch.cat([torch.cat([Mcc, Ty], 1), torch.cat([Ty.T, gcc * tw.W], 1)], 0)
                 if k:
-                    MS = p.m_cross(c).to(sd) + diag_cumsum((self.USt @ w2c + self.W2St @ ucr).view(k, nt, nt))
+                    if tw.kind == "identity":
+                        MS = p.m_cross(c).to(sd) + diag_cumsum((self.USt @ w2c + self.W2St @ ucr).view(k, nt, nt))
+                    else:
+                        MS = p.m_cross(c).to(sd) + tw.pair(self.uS, w2c[None]) + tw.pair(self.w2[self.S_t], ucr[None])
                     y_S = (p.a2[self.S_t, c] - torch.einsum("amt,m->at", self.u2S, lam)) / lcc \
                         - rs * torch.einsum("amt,m->at", self.uS, g)
-                    mcols = [MS.reshape(k * nt, nt), toeplitz(y_S, nt, nt).reshape(k * nt, nt)]
+                    mcols = [MS.reshape(k * nt, nt), tw.tw(y_S).reshape(k * nt, nt)]
             else:
                 M0 = Mcc
                 if k:
@@ -952,7 +1047,7 @@ class GreedyState:
                 if k:
                     # M^{S+c} = M^S + uh z^T + z uh^T,  z_c = -sqrt(s) y_c + (s g_cc / 2) u_c
                     zc = -rs * (u2c[S_t] - rs * torch.einsum("amt,m->at", self.u[S_t], g)) + (0.5 * s * gcc) * uc[S_t]
-                    zh = toeplitz(zc, nt, nt).reshape(n_k, nt).to(dt)
+                    zh = self.tw.tw(zc).reshape(n_k, nt).to(dt)  # T(z_c) W: M^{S+c} = M^S + uh W zh^T + zh W uh^T
                     rank_update_upper_(self._mt_upper(n_k), uh, zh)
                     rank_update_upper_(self._mt_upper(n_k), zh, uh)
                     del zh
@@ -973,8 +1068,11 @@ class GreedyState:
                 bnew = self._cond_b(bnew, ur[k], self.wq)
             if self.stda:
                 w2r = -rs * self.u2[rows] + (0.5 * s) * torch.einsum("mp,apt->amt", self.G2, ur)
-                W2Rt = w2r.permute(0, 2, 1).reshape((k + 1) * nt, k + 1)
-                mraw = mraw + diag_cumsum((URt @ w2r[k] + W2Rt @ ur[k]).view(k + 1, nt, nt))
+                if self.tw.kind == "identity":
+                    W2Rt = w2r.permute(0, 2, 1).reshape((k + 1) * nt, k + 1)
+                    mraw = mraw + diag_cumsum((URt @ w2r[k] + W2Rt @ ur[k]).view(k + 1, nt, nt))
+                else:
+                    mraw = mraw + self.tw.pair(ur, w2r[k][None]) + self.tw.pair(w2r, ur[k][None])
 
             if self.Kh is None:
                 self._set_border(self.P.upper(n_new), s * raw, unit_diag=True)
@@ -1066,7 +1164,11 @@ def build_parser():
                     help="the pressure files are Lagrangian: use a - rho g Gamma_red (and a2 - rho g Gamma2)")
     ap.add_argument("--h5_store_B", default=None, help="B = cov(pressure rows, QoI) (N, nqt): qoi, aqoi")
     ap.add_argument("--gamma_q", default=FILES + "/Kq_prior_4.h5", help="Gamma_q, dataset mat (nqt^2,): qoi")
-    ap.add_argument("--h5_store_M", default=None, help="M = G G^* (M_matrix, same layout as K): aoptimal")
+    ap.add_argument("--h5_store_M", default=None,
+                    help="parameter-space matrix (M_matrix, same layout as K): G G^* for aoptimal, G D D^* G^* "
+                         "(M_disp_<tag>) for adisp, G C^* C G^* (M_hist_<tag>) for ahist")
+    ap.add_argument("--param_steps", type=int, default=PARAM_STEPS,
+                    help="ahist: parameter time steps (rows of the cumulative-sum operator C)")
     ap.add_argument("--a_tensor", default=FILES + "/a_tensor_600_sensors.npz")
     ap.add_argument("--gamma_red", default=OUT + "/gamma_red_600_sensors.npz")
     ap.add_argument("--aq_tensor", default=OUT + "/aq_tensor_600_sensors.npz")
@@ -1114,6 +1216,17 @@ def _k_is_lagrangian(attrs):
     return None
 
 
+def check_m_weight(attrs, objective, path="M", param_steps=PARAM_STEPS):
+    """The M file must hold the matrix of the objective's time weight (attribute ``time_weight``; files
+    without it are the standard-A G G^*), and an ahist file the same number of parameter steps."""
+    tw = attrs.get("time_weight", "identity")
+    tw = tw.decode() if isinstance(tw, bytes) else str(tw)
+    if tw != STDA_WEIGHT[objective]:
+        raise ValueError(f"{path} has time_weight {tw!r}; --objective {objective} needs {STDA_WEIGHT[objective]!r}")
+    if objective == "ahist" and int(attrs.get("param_steps", param_steps)) != int(param_steps):
+        raise ValueError(f"{path} was built for {int(attrs['param_steps'])} parameter steps, not {param_steps}")
+
+
 def _read_ids(path):
     arr = np.loadtxt(path, ndmin=2)
     return [int(x) for x in arr[:, 0]] if arr.size else []
@@ -1125,11 +1238,11 @@ def main(argv=None):
     if budget is None:
         raise SystemExit("a budget is required (positional or --budget)")
     paired, obj = args.velocity == "paired", args.objective
-    goal, stda = obj in ("qoi", "aqoi"), obj == "aoptimal"
+    goal, stda = obj in ("qoi", "aqoi"), obj in STDA_WEIGHT
     if goal and not args.h5_store_B:
         raise SystemExit(f"--objective {obj} needs --h5_store_B")
     if stda and not args.h5_store_M:
-        raise SystemExit("--objective aoptimal needs --h5_store_M")
+        raise SystemExit(f"--objective {obj} needs --h5_store_M")
 
     if args.no_mpi:
         comm, rank, size = None, 0, 1
@@ -1200,6 +1313,8 @@ def main(argv=None):
         lo, hi = min(n, rank * per), min(n, (rank + 1) * per)
         prob = H5Problem(args.h5_store, s, lo, hi, device, dtype, b_path=args.h5_store_B, m_path=args.h5_store_M,
                          need_b=goal, need_m=stda)
+        if stda:
+            check_m_weight(prob.dm.attrs, obj, args.h5_store_M, args.param_steps)
         if obj == "qoi":
             with h5py.File(args.gamma_q, "r") as h:
                 g = h["mat"][:] if "mat" in h else h[list(h.keys())[0]][:]
@@ -1223,7 +1338,7 @@ def main(argv=None):
             prob.set_velocity_tensors(**vel)
             del vel
         state = GreedyState(prob, obj, args.velocity, dtype, capacity=budget, stda_arith=args.stda_arith,
-                            kt_host=args.kt_host)
+                            kt_host=args.kt_host, param_steps=args.param_steps)
         prob.Gq = None  # the state keeps its own conditioned copy
     except SystemExit:
         raise
@@ -1347,7 +1462,8 @@ def main(argv=None):
         timing = {"selection_seconds": round(sel_s, 2), "n_start": int(n_start), "n_end": len(S),
                   "n_new": len(S) - n_start, "objective": obj, "velocity": args.velocity, "nt": nt,
                   "ranks": size, "precision": args.precision,
-                  "vel_noise_ratio": args.vel_noise_ratio if paired else None, "stda_arith": args.stda_arith if stda else None, "steps": steps}
+                  "vel_noise_ratio": args.vel_noise_ratio if paired else None, "stda_arith": args.stda_arith if stda else None,
+                  "param_steps": args.param_steps if obj == "ahist" else None, "steps": steps}
         with open(args.checkpoint_file + ".timing.json", "w") as f:
             json.dump(timing, f, indent=1)
         print(f"SELECTION_SECONDS={sel_s:.2f} N_NEW={len(S) - n_start}", flush=True)

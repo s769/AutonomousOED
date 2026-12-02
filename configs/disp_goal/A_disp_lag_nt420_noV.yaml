@@ -1,0 +1,10 @@
+# A_disp_lag_nt420_noV: final-displacement A-optimal (adisp), lagrangian pressure, 420 s observation window, pressure only
+criterion: A
+goal_oriented: false
+target: displacement
+pressure: lagrangian
+obs_window_steps: null
+velocity:
+  paired: false
+budget: 175
+r_sq: 1.0e4

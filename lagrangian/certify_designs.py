@@ -43,11 +43,14 @@ def files(tag):
     native = eul and nt == 420
     k = FILES + "/K_prior_4_2d_rebuilt.h5" if native else f"{OUT}/K_{base}_2d.h5"
     b = FILES + "/GFqs_prior_4_2d.h5" if native else f"{OUT}/B_{base}.h5"
-    return k, b, f"{OUT}/M_{base}_2d.h5", (not eul), paired
+    return k, b, {o: f"{OUT}/{pre}_{base}_2d.h5" for o, pre in M_PREFIX.items()}, (not eul), paired
+
+
+M_PREFIX = {"aoptimal": "M", "adisp": "M_disp", "ahist": "M_hist"}
 
 
 def split_name(name):
-    for o in sv.OBJECTIVES:
+    for o in sorted(sv.OBJECTIVES, key=len, reverse=True):
         if name.startswith(o + "_"):
             return o, name[len(o) + 1:]
     raise ValueError(f"cannot parse design name {name}")
@@ -108,7 +111,8 @@ def main():
             continue
         S = np.loadtxt(f"{args.designs_dir}/{dname}.txt", usecols=0, ndmin=1).astype(int).tolist()[:k_budget]
         kf, bf, mf, lag, paired = files(tag)
-        goal, stda = obj in ("qoi", "aqoi"), obj == "aoptimal"
+        goal, stda = obj in ("qoi", "aqoi"), obj in sv.STDA_WEIGHT
+        mf = mf.get(obj)
         prob = None
         n_probe = None
         import h5py
@@ -118,6 +122,8 @@ def main():
         per = math.ceil(n_probe / size)
         lo, hi = min(n_probe, rank * per), min(n_probe, (rank + 1) * per)
         prob = sv.H5Problem(kf, s, lo, hi, dev, dtype, b_path=bf, m_path=mf, need_b=goal, need_m=stda)
+        if stda:
+            sv.check_m_weight(prob.dm.attrs, obj, mf)
         n, nt = prob.n, prob.nt
         if obj == "qoi":
             if gq is None:
@@ -138,7 +144,7 @@ def main():
             del vel
         top = min(len(S), args.max_size or len(S))
         state = sv.GreedyState(prob, obj, "paired" if paired else "none", dtype, capacity=max(top, 1),
-                               kt_host=stda and paired)
+                               kt_host=stda and paired, param_steps=sv.PARAM_STEPS)
         prob.Gq = None
         cps = sorted(set(range(0, top + 1, args.stride)) | {top}) if args.checkpoints is None \
             else sorted({c for c in args.checkpoints if 0 <= c <= top})
@@ -163,7 +169,7 @@ def main():
                 panels = [(c0, min(nn, c0 + nt)) for c0 in range(0, nn, nt)]
                 part = cert.trace_kinv_m(state, panels[rank::size]) if cp else 0.0
                 tr = comm.allreduce(part, op=MPI.SUM)
-                g2 = nt * float(state.G2.diagonal().sum()) if paired else 0.0
+                g2 = state.tw.trace * float(state.G2.diagonal().sum()) if paired else 0.0
                 f_S = g2 + tr
             else:
                 f_S = float(state.value)

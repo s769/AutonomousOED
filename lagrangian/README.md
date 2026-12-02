@@ -145,6 +145,8 @@ the small lag tensors `u`, `wq`, and scores a candidate as one bordered block of
 | `$O/jobs/run_select.sh` | selection launcher (`h5torch-mpi-cu13` env, auto-resume) |
 | `build_gram.py` | exact `M = G G^*` (and `K = F G^*` blocks) from adjoint-vector trees on GPUs; `validate` / `create` / `run` / `assemble-velocity` / `check`; jobs `$O/jobs/gram_*.sbatch` |
 | `build_m_inputs.py` | derived M files: `--nt-obs`, `--lagrangian` (a -> a2, Gamma_red -> gamma2); `--check-k` re-verifies the relation on K |
+| `build_m_weighted.py` | time-weighted `M^disp = G D D^* G^*` / `M^hist = G C^* C G^*` for the displacement objectives `adisp` / `ahist` (`DISP_GOAL.md`), derived in one pass from the fp64 `M_eul_nt420_2d.h5` for both pressure types and windows; `create` / `run` (multi-node) / `verify` |
+| `collect_inversion_tables.py` | `results.csv` / `uq_results.csv`-style tables of chosen AutonomousInversion design cases, written to new files |
 | `reduced_prior.py --full-output --gram-output` | full prior columns `Gamma e_x` at the 600 sensors and `gamma2 = rstar^T rstar` |
 | `check_rstar.py` | rstar(600) vs rstar(175), gamma2, Gamma_red cross-checks |
 
