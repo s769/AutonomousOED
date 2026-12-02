@@ -17,6 +17,9 @@ This repository contains the scripts used to reproduce the performance benchmark
 - `evaluate_uniform_grid.py`: objective value of a uniform-grid sensor network.
 - `plot_single_gpu.py`, `plot_scaling_results.py`, `plot_io_trace.py`, `animate_sensor_select.py`: figures.
 - `d_opt_certificate.py` / `scripts/certify_d_optimality.py`: a-posteriori optimality certificates for existing regular D-optimal designs.
+- `aoed_paths.py`: locations of the Cascadia input data. The defaults are the original (NERSC) paths, and
+  `AOED_DATA_ROOT=<root>` redirects all of them. `frontier/` holds the job scripts and runbook for running the
+  Cascadia studies on OLCF Frontier (`frontier/README.md`).
 - `tests/`: CPU unit tests on small synthetic problems (dense brute-force references; no GPU or data files):
   `python -m pytest -q tests`. Most need PyTorch, NumPy and h5py; `test_eval_design.py`,
   `test_certificate_summary.py` and `test_compare_designs.py` also run without PyTorch, and

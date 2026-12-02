@@ -1,0 +1,67 @@
+# Environment for the Cascadia OED studies on OLCF Frontier.  Source it (every frontier/*.sbatch does):
+#
+#     source frontier/env.sh
+#
+# Everything can be overridden by exporting the variable before sourcing.  Items marked UNVERIFIED were taken
+# from the OLCF documentation (frontier/README.md, "OLCF facts") but have not been run on Frontier by us.
+
+# --- project and locations --------------------------------------------------------------------------------
+export AOED_PROJECT=${AOED_PROJECT:-geo165}
+# data root = the destination of the Globus transfer; aoed_paths.py redirects every hard-coded Perlmutter
+# path to $AOED_DATA_ROOT/{files,files/lagr_oed,mesh_generation}
+export AOED_DATA_ROOT=${AOED_DATA_ROOT:-/lustre/orion/${AOED_PROJECT}/proj-shared/cascadia_oed}
+export AOED_RESULTS=${AOED_RESULTS:-$AOED_DATA_ROOT/results}          # results/<study>/ (layout as on Perlmutter)
+export AOED_TRANSFER=${AOED_TRANSFER:-$AOED_DATA_ROOT/frontier_transfer}  # validation_reference.json, checksums
+export AOED_REPO=${AOED_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
+# conda environment (frontier/setup_env.sh builds it).  /ccs/proj is not purged (Orion purges after 90 days);
+# OLCF notes that environments on NFS start more slowly than on Orion (UNVERIFIED how much it matters here).
+export AOED_ENV=${AOED_ENV:-/ccs/proj/${AOED_PROJECT}/${USER}/envs/aoed-frontier}
+
+# --- modules (UNVERIFIED combination: OLCF PyTorch guide uses PrgEnv-gnu/8.7.0 + cpe/26.03 + rocm/7.1.1;
+#     its mpi4py / h5py guide uses PrgEnv-gnu/8.6.0).  Set AOED_MODULES to replace the whole list.
+: "${AOED_MODULES:=PrgEnv-gnu/8.7.0 cpe/26.03 miniforge3/23.11.0-0 rocm/7.1.1 craype-accel-amd-gfx90a}"
+if command -v module >/dev/null 2>&1; then
+  module load $AOED_MODULES >/dev/null 2>&1 || echo "env.sh: WARNING: module load $AOED_MODULES failed" >&2
+fi
+export LD_LIBRARY_PATH=${CRAY_LD_LIBRARY_PATH:-}:${LD_LIBRARY_PATH:-}
+
+# --- python -----------------------------------------------------------------------------------------------
+if [ -d "$AOED_ENV" ]; then
+  # conda activate inside batch jobs: OLCF notes the environment is deactivated at job start
+  if command -v conda >/dev/null 2>&1; then
+    eval "$(conda shell.bash hook)" 2>/dev/null && conda activate "$AOED_ENV" 2>/dev/null
+  fi
+  export PATH=$AOED_ENV/bin:$PATH
+fi
+export PYTHONNOUSERSITE=1 PYTHONUNBUFFERED=1 HDF5_USE_FILE_LOCKING=FALSE
+export PYTHONPATH=$AOED_REPO${PYTHONPATH:+:$PYTHONPATH}
+
+# --- GPU / runtime ----------------------------------------------------------------------------------------
+# allocator: the code sets PYTORCH_CUDA_ALLOC_CONF (expandable_segments) when unset; ROCm builds read
+# PYTORCH_HIP_ALLOC_CONF (UNVERIFIED whether expandable_segments is honoured on ROCm 7.1: a warning is harmless)
+export PYTORCH_HIP_ALLOC_CONF=${PYTORCH_HIP_ALLOC_CONF:-garbage_collection_threshold:0.5,expandable_segments:True}
+# MIOpen disk cache on node-local /tmp (OLCF PyTorch guide; MIOpen is not used by this code, harmless)
+export MIOPEN_USER_DB_PATH=${MIOPEN_USER_DB_PATH:-/tmp/miopen-$USER-${SLURM_JOB_ID:-0}}
+export MIOPEN_CUSTOM_CACHE_DIR=$MIOPEN_USER_DB_PATH
+mkdir -p "$MIOPEN_USER_DB_PATH" 2>/dev/null || true
+export OMP_NUM_THREADS=${OMP_NUM_THREADS:-7}
+export AOED_IO_THREADS=${AOED_IO_THREADS:-16}   # preads in flight per rank on the flat K (Perlmutter: 48 at 32 cores/rank)
+export PMI_MMAP_SYNC_WAIT_TIME=${PMI_MMAP_SYNC_WAIT_TIME:-900}
+
+# --- launch helpers ---------------------------------------------------------------------------------------
+# One rank per GCD, 7 cores each (core 0 of every L3 region is reserved by low-noise mode), the GCD closest to
+# the cores; each rank sees one device, numbered 0 (OLCF Frontier user guide).
+aoed_srun() {  # aoed_srun NODES PROGRAM ARGS...   (8 ranks per node)
+  local nn=$1; shift
+  srun -u -N "$nn" -n $((8 * nn)) -c 7 --gpus-per-task=1 --gpu-bind=closest --export=ALL "$@" </dev/null
+}
+aoed_srun_n() {  # aoed_srun_n NODES RANKS PROGRAM ARGS...   (fewer ranks, still one GCD each)
+  local nn=$1 nr=$2; shift 2
+  srun -u -N "$nn" -n "$nr" -c 7 --gpus-per-task=1 --gpu-bind=closest --export=ALL "$@" </dev/null
+}
+aoed_log() { echo "[$(date -Is)] $*"; }
+# every python entry point goes through launch.py (mpi4py imported before torch; see launch.py)
+export AOED_PY="python -u $AOED_REPO/frontier/launch.py"
+# done markers: aoed_done NAME / aoed_is_done NAME (per results directory)
+aoed_done() { mkdir -p "$AOED_RESULTS/.done"; date -Is > "$AOED_RESULTS/.done/$1"; }
+aoed_is_done() { [ -e "$AOED_RESULTS/.done/$1" ]; }
