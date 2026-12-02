@@ -578,6 +578,17 @@ def main():
         ),
     )
     parser.add_argument(
+        "--forced_order",
+        type=str,
+        default=None,
+        help=(
+            "Design file (first column = sensor index): instead of choosing the best "
+            "candidate, step k scores only the k-th sensor of this file through the "
+            "same update path, so the checkpoint holds the objective trajectory of a "
+            "given order at --precision. Budget is capped at the file length."
+        ),
+    )
+    parser.add_argument(
         "--wait_for_go",
         type=str,
         default=None,
@@ -588,6 +599,11 @@ def main():
         ),
     )
     args = parser.parse_args()
+    forced_order = None
+    if args.forced_order:
+        _fo = np.loadtxt(args.forced_order, ndmin=2)
+        forced_order = [int(x) for x in _fo[:, 0]]
+        args.budget = min(args.budget, len(forced_order))
     n_at_rebuild = 0
     t_sel0 = None
 
@@ -1031,11 +1047,15 @@ def main():
         refreshed_L = False
         refreshed_full = False
         while k < args.budget:
-            valid_candidates = [
-                i
-                for i in local_candidate_indices
-                if i not in S_indices and i not in exclude_set
-            ]
+            if forced_order is not None:
+                fc = forced_order[k]
+                valid_candidates = [fc] if fc in local_candidate_indices else []
+            else:
+                valid_candidates = [
+                    i
+                    for i in local_candidate_indices
+                    if i not in S_indices and i not in exclude_set
+                ]
             actual_evals = len(valid_candidates)
 
             if grow_L:
