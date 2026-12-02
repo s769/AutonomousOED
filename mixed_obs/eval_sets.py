@@ -230,6 +230,12 @@ def main():
     base, cur = None, None
     nfail = 0
     for i, d in enumerate(mine):
+        # finished meanwhile by another job on the same output directory: skip (the group's ranks agree)
+        skip = d["name"] in done_names(args.out) if lr == 0 else None
+        if comm.Get_size() > 1:
+            skip = comm.bcast(skip, root=0)
+        if skip:
+            continue
         if d["setup"] != cur:
             base = None
             if dev.type == "cuda":
