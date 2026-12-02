@@ -106,6 +106,12 @@ velocity rows. Tested against brute force with noise `blockdiag(I, alpha I)`.
   against explicit Toeplitz products, the M derivation (Eulerian full-window M + Lagrangian
   correction -> `M^disp`, `M^hist` of each window and pressure type) against the dense operators, and
   the command line including the `time_weight` attribute check.
-* On the Cascadia operators: `f_adisp` of the existing designs from the GPU evaluator
-  (`cross_eval_gpu.py`, `M_disp_*` files) against `sum(disp_UQ_1e4.h5)` of their AutonomousInversion
-  UQ runs (independent FFT / explicit-inverse route); see the study notes for the numbers.
+* On the Cascadia operators (2026-12-01): `f_adisp` of the 32 knob-study designs and the ad hoc 175
+  set from the GPU evaluator (`cross_eval_gpu.py`, fp32 `M_disp_*` files) against `sum(disp_UQ_1e4.h5)`
+  of their AutonomousInversion UQ runs (explicit `K~^-1` of the design, `V` built from the adjoint
+  trees: an independent route) and, at k = 25, 50, 100, against `disp_UQ_by_count_1e4.h5`: agreement to
+  5e-6 relative or better for all 20 pressure-only cases (both pressure types and windows) and to 7e-6
+  for the 12 paired cases (velocity noise ratio 1, the ratio of those UQ runs), i.e. the velocity-
+  conditioned `W = 1 1^T` path is checked on the real operators too.  The written `M_disp` / `M_hist`
+  blocks equal an fp64 recomputation from `M_eul_nt420_2d.h5` (+ Lagrangian correction) to fp32
+  rounding (6e-8) on sampled row strips.
