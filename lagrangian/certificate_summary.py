@@ -48,9 +48,56 @@ def main():
         if os.path.exists(p):
             oracle[t] = json.load(open(p))
 
+    import glob
+
+    def d_bound_extra(t):
+        """min U(S) for D over the extra sets: stride-1 prefixes, other designs' prefixes and sets
+        (runs_extra/doptimal_<t>[__<design>].json) and the local search (udescent/)."""
+        vals = {}
+        for p in [f"{args.cert_dir}/runs_extra/doptimal_{t}.json"] + \
+                sorted(glob.glob(f"{args.cert_dir}/runs_extra/doptimal_{t}__*.json")):
+            if os.path.exists(p):
+                vals[os.path.basename(p)[:-5]] = json.load(open(p))["U_marg_best"]
+        p = f"{args.cert_dir}/udescent/udescent_doptimal_{t}.json"
+        if os.path.exists(p):
+            vals["udescent"] = json.load(open(p))["U_best"]
+        return vals
+
     def best_marg(o, t):
         r = runs.get((o, t))
-        return r["U_marg_best"] if r else None
+        u = [r["U_marg_best"]] if r else []
+        if o == "doptimal":
+            u += list(d_bound_extra(t).values())
+        return min(u) if u else None
+
+    def relax_lower(o, t):
+        vals = [json.load(open(p))["f_w"] for p in
+                glob.glob(f"{args.cert_dir}/relax_lower/relax_lower_{o}_{t}.m*.json")]
+        sp = f"{args.cert_dir}/full600/spread_{t}.json"
+        if os.path.exists(sp) and o in ("qoi", "aqoi"):
+            vals.append(json.load(open(sp))[o]["f_w"])
+        return max(vals) if vals else None
+
+    def spread_fw(o, t):
+        sp = f"{args.cert_dir}/full600/spread_{t}.json"
+        if os.path.exists(sp) and o in ("qoi", "aqoi"):
+            return json.load(open(sp))[o]["FW_bound"]
+        return None
+
+    full600 = {}
+    fp = f"{args.cert_dir}/full600_values.csv"
+    if os.path.exists(fp):
+        for row in csv.DictReader(open(fp)):
+            o_, t_ = row.get("objective"), row.get("tag") or row.get("setup")
+            v = row.get("f_V") or row.get("value") or row.get("f")
+            if o_ and t_ and v not in (None, ""):
+                full600[(o_, t_.replace("all600_", ""))] = float(v)
+
+    curv = {}
+    for t in TAGS:
+        p = f"{args.cert_dir}/full600/curvature_{t}.json"
+        if os.path.exists(p):
+            curv[t] = json.load(open(p))
 
     out = []
     for t in TAGS:
@@ -67,7 +114,7 @@ def main():
                 if fw_full:
                     bounds["FW_full"] = min(fw_full)
                 if o == "doptimal":
-                    bounds["submodular"] = r["U_marg_best"]
+                    bounds["submodular"] = best_marg(o, t)
             orc = oracle.get(t, {})
             if o == "aqoi":
                 if "trace_Gq_over_s" in orc:
@@ -86,14 +133,37 @@ def main():
             npz = f"{args.cert_dir}/runs/{o}_{t}.npz"
             if os.path.exists(npz):
                 viol = cert.submodularity_violations(np.load(npz)["gains"], rtol=args.viol_rtol)
+            if (o, t) in full600:
+                bounds["saturation_f600"] = full600[(o, t)]
+            if spread_fw(o, t) is not None:
+                bounds["FW_spread"] = spread_fw(o, t)
             heur = r["U_marg_best"] if (r is not None and o != "doptimal") else None
             best_name, best = (min(bounds.items(), key=lambda kv: kv[1]) if bounds else (None, None))
             fu = xeval.get(t, {}).get(o, {}).get("uniform175", {}).get(kk)
+            lo_rel = relax_lower(o, t)
+            if f is not None:  # the design itself is a feasible point of the relaxation
+                lo_rel = f if lo_rel is None else max(lo_rel, f)
+            if lo_rel is None or best is None:
+                relax_status = "undecided"
+            elif lo_rel > best:
+                relax_status = "relaxation cannot beat current bound"
+            else:
+                relax_status = "undecided"
+            orc_t = oracle.get(t, {})
+            x = orc_t.get("s_lmax_Cii")
             row = dict(design=f"{o}_{t}", objective=o, tag=t, f_S=f,
-                       U_submodular_D=bounds.get("submodular"), FW_unsel=bounds.get("FW_unsel"),
+                       U_submodular_D=bounds.get("submodular"),
+                       U_submodular_D_greedy_stride5=(r["U_marg_best"] if (r is not None and o == "doptimal") else None),
+                       FW_unsel=bounds.get("FW_unsel"),
                        FW_full=bounds.get("FW_full"), prior_saturation=bounds.get("prior_saturation"),
                        oracle_submodular=bounds.get("oracle_submodular"), oracle_FW=bounds.get("oracle_FW"),
                        data_processing_D=bounds.get("data_processing_D"),
+                       saturation_f600=bounds.get("saturation_f600"), FW_spread=bounds.get("FW_spread"),
+                       relaxed_opt_lower_bound=lo_rel, relaxation_status=relax_status,
+                       relaxation_max_gain=(max(0.0, 1.0 - lo_rel / best) if (lo_rel and best) else None),
+                       curvature_c=(curv.get(t, {}).get("c") if o == "doptimal" else None),
+                       curvature_apriori_bound=(f / curv[t]["apriori_factor"] if (o == "doptimal" and t in curv and f) else None),
+                       submod_ratio_gamma_lb=(1.0 / (x * (1.0 + x)) if (x and o != "doptimal") else None),
                        best_rigorous_bound=best, best_bound_kind=best_name,
                        certified_ratio=(f / best) if (f is not None and best) else None,
                        f_uniform175=fu, uniform_ratio=(fu / best) if (fu is not None and best) else None,

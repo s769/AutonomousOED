@@ -284,3 +284,26 @@ def test_frank_wolfe_bound_rejects_infeasible_point():
         cert.frank_wolfe_bound(1.0, g, np.ones(4), 2)  # sum w = 4 > k = 2
     with pytest.raises(ValueError):
         cert.frank_wolfe_bound(1.0, g, np.array([1.5, 0, 0, 0]), 2)
+
+
+@pytest.mark.parametrize("variant", ["eul_trunc", "lag_trunc"])
+@pytest.mark.parametrize("velocity", VELOCITY)
+@pytest.mark.parametrize("objective", OBJECTIVES)
+def test_equal_weight_point_is_rescaled_objective(synth, variant, velocity, objective):
+    """f(t 1_T) of the relaxation = the objective of T at prior scale t s (x t for the A objectives), which
+    certify_relax_lower.py uses to evaluate cheap feasible points of P_k."""
+    sys.path.insert(0, os.path.join(ROOT, "lagrangian"))
+    from certify_relax_lower import relaxed_value
+
+    sy = synth[variant]
+    T, t = [9, 2, 7, 0, 5], 0.6
+    w = np.zeros(N)
+    w[T] = t
+    s0 = sy.s
+    try:
+        sy.s = t * s0
+        st = make_state(sy, objective, velocity, T)
+        v = st.value
+    finally:
+        sy.s = s0
+    assert rel(relaxed_value(objective, v, t), f_weighted(sy, objective, velocity, w)) < 1e-9
