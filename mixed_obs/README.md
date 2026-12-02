@@ -42,6 +42,13 @@ with the tree vectors (FFT, batched per frequency), the Lagrangian correction an
 through `Gamma R^*` columns. It reports the time-integrated error (cumulative trapezoid in time, l2
 over all steps and nodes, as AutonomousInversion `time_integrated_error.py`) and the space-time error.
 
+Velocity noise: `--vel-noise-ratio alpha` (run_study.py, eval_sets.py; `CascadiaOps(vel_noise_ratio=)`)
+sets the noise covariance to blockdiag(I, alpha I): velocity data, pressure-velocity and QoI-velocity
+covariances are scaled by alpha^-1/2 and the velocity-velocity covariance by 1/alpha (whitened rows),
+the noisy velocity data come from the file matching alpha (`velocity_noisy_path`), and
+`param_error.py` scales the velocity rows of `G^* y` by alpha^-1/2 (`vel_noise_ratio` in the branch
+JSON). alpha = 1 (default) leaves every tensor untouched.
+
 ## Files
 
 | file | purpose |
@@ -54,8 +61,12 @@ over all steps and nodes, as AutonomousInversion `time_integrated_error.py`) and
 | `run_study.py` | MPI driver: groups, branches, per-branch JSON / npz outputs |
 | `param_error.py` | time-integrated and space-time parameter errors of many designs |
 | `collect.py` | results table, design files, plot-ready curves |
+| `eval_sets.py` | many fixed designs per job (rank groups, shards, restartable): values, realised QoI errors split at the end of the window, `K^-1 d` for `param_error.py` |
+| `sweep_specs.py`, `sweep_collect.py` | the four sweep studies (observation window, error vs number of sensors, random designs, sensor loss): design lists, index files, tables |
 
 Tests: `tests/test_block_greedy.py` (dense fp64 brute force on the synthetic problem of
 `tests/test_select_velocity.py`: block rows, values and QoI MAP of arbitrary mixed sequences,
 `K^-1 d` of prefixes, greedy picks for every objective with joint, conditioned and velocity-first
-candidate sets, snapshot/restore, the velocity-conditioned provider, spatial velocity-only formulas).
+candidate sets, snapshot/restore, the velocity-conditioned provider, spatial velocity-only formulas);
+`tests/test_sweeps.py` (fixed-design evaluator, window split, velocity noise ratio against dense brute
+force, alpha = 1 bit-identity, coalesced / cached flat-file reads, design lists and seeds).

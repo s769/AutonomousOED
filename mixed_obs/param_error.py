@@ -85,8 +85,8 @@ def load_configs(paths, only_prefixes=None):
                 if name in seen:
                     continue
             seen.add(name)
-            cfgs.append(dict(name=name, setup=js["setup"],
-                             lag=js["pressure"] == "lag", nt=nt, channels=ch, y=y))
+            cfgs.append(dict(name=name, setup=js["setup"], lag=js["pressure"] == "lag", nt=nt, channels=ch, y=y,
+                             vw=float(js.get("vel_noise_ratio", 1.0)) ** -0.5))
     return cfgs
 
 
@@ -106,8 +106,8 @@ def build_inputs(cfgs, nrhs=2):
                     if c["lag"]:
                         S = np.cumsum(v[::-1])[::-1]  # sum_{t >= l} y(t), l < nt (zero beyond)
                         Y[b, ch, :nt] -= co.RHO_G * S
-                else:
-                    Y[b, ch - N, :nt] += v
+                else:  # whitened velocity rows (noise ratio alpha): G_v^* scaled by alpha^-1/2
+                    Y[b, ch - N, :nt] += c.get("vw", 1.0) * v
     return Xp, Y
 
 

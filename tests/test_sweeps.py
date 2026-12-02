@@ -1,0 +1,353 @@
+"""mixed_obs sweep tooling: coalesced K / B reads, the fixed-design evaluator (eval_sets.py) against
+dense fp64 brute force (values, realised QoI errors, window / forecast split, K^-1 d, velocity
+elimination), and the design lists of sweep_specs.py (random subsets, loss draws, orders)."""
+import os
+import sys
+from concurrent.futures import ThreadPoolExecutor
+
+import numpy as np
+import pytest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+sys.path.insert(0, os.path.join(ROOT, "mixed_obs"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import channel_ops as co  # noqa: E402
+import eval_sets as es  # noqa: E402
+import sweep_specs as ss  # noqa: E402
+from test_block_greedy import Mixed, rel  # noqa: E402
+from test_select_velocity import N, NQ, NTQ, VARIANTS, Synth  # noqa: E402
+
+
+# ---------------------------------------------------------------------------------------------
+def test_coalesce_runs():
+    P = [0, 1, 2, 7, 8, 20, 26, 40]
+    assert co.coalesce_runs(P, None) == [(0, 41, 0, 8)]
+    assert co.coalesce_runs(P, 0) == [(0, 3, 0, 3), (7, 9, 3, 5), (20, 21, 5, 6), (26, 27, 6, 7), (40, 41, 7, 8)]
+    assert co.coalesce_runs(P, 5) == [(0, 9, 0, 5), (20, 27, 5, 7), (40, 41, 7, 8)]
+    with pytest.raises(AssertionError):
+        co.coalesce_runs([3, 1], 2)
+
+
+class FakeFlat(co.CascadiaOps):
+    """CascadiaOps read paths on small raw files (no Cascadia data)."""
+
+    def __init__(self, tmp, n, nt, nqt, NT=co.NT_FULL, seed=0):
+        rng = np.random.default_rng(seed)
+        self.n, self.nt, self.N, self.nqt, self.pressure = n, nt, n * NT, nqt, "eul"
+        self.K = rng.standard_normal((self.N, self.N))
+        self.B = rng.standard_normal((nqt, self.N))  # QoI-major
+        kp, bp = os.path.join(tmp, "K.bin"), os.path.join(tmp, "B.bin")
+        with open(kp, "wb") as f:
+            f.write(b"\0" * 24)
+            f.write(self.K.tobytes())
+        with open(bp, "wb") as f:
+            f.write(self.B.tobytes())
+        self.kfd, self.k_off = os.open(kp, os.O_RDONLY), 24
+        self.bfd, self.b_off = os.open(bp, os.O_RDONLY), 0
+        self.pool = ThreadPoolExecutor(4)
+        self.cache_b = False
+
+
+@pytest.mark.parametrize("gap", [None, 0, 1, 4])
+def test_flat_reads_exact_columns(tmp_path, gap, monkeypatch):
+    monkeypatch.setattr(co, "NT_FULL", 7)
+    f = FakeFlat(str(tmp_path), n=9, nt=5, nqt=6, NT=7)
+    f.max_gap = gap
+    NT, nt = 7, 5
+    P = [0, 2, 3, 7, 8]
+    cols = np.concatenate([np.arange(j * NT, j * NT + nt) for j in P])
+    for i in (0, 3, 8):
+        ref = f.K[i * NT : i * NT + nt][:, cols]
+        assert np.array_equal(f.pp_rows(i, P), ref)
+        f.prefetch(i, P)
+        assert np.array_equal(f.pp_rows(i, P), ref)  # served by the prefetch
+    assert not f._pf
+    assert np.array_equal(f.bp_rows(P), f.B[:, cols].T)
+    f.cache_b = True  # all sensors read once, then indexed
+    assert np.array_equal(f.bp_rows(P), f.B[:, cols].T) and f._bcache.shape == (9 * nt, 6)
+    assert np.array_equal(f.bp_rows([1, 4]), f.B[:, np.r_[7:12, 28:33]].T)
+
+
+def test_cached_lagrangian_b_rows(tmp_path, monkeypatch):
+    monkeypatch.setattr(co, "NT_FULL", 7)
+    f = FakeFlat(str(tmp_path), n=9, nt=5, nqt=2 * 7, NT=7)
+    f.pressure, f.max_gap = "lag", 4
+    f.aq_np = np.random.default_rng(3).standard_normal((2, 9, 7))
+    ref = f.bp_rows([0, 3, 8])
+    f.cache_b = True
+    assert np.allclose(f.bp_rows([0, 3, 8]), ref, rtol=0, atol=1e-13)
+
+
+# ---------------------------------------------------------------------------------------------
+@pytest.fixture(scope="module")
+def mixed():
+    return {name: Mixed(Synth(nt, rg)) for name, (nt, rg) in VARIANTS.items()}
+
+
+def test_window_split_layout():
+    m = es.window_split(3, 2, ntq=5)
+    assert m.tolist() == [False, False, False, True, True] * 2
+    qt = np.arange(1.0, 11.0)
+    q = np.stack([qt * 0.9, qt], -1)
+    out = es.split_metrics(qt, q, np.ones(10), 2 * np.ones(10), m)
+    assert abs(out["qerr_fc_noisy"] - 0.1) < 1e-14 and out["qerr_fc_clean"] == 0.0
+    assert out["qvar_fc"] == 0.5 and out["qvar_win"] == 0.5
+    assert "qerr_fc_noisy" not in es.split_metrics(qt, q, np.ones(10), np.ones(10), np.zeros(10, bool))
+
+
+def test_assign_balances_and_is_deterministic():
+    costs = [5, 1, 9, 3, 3, 7, 2]
+    a = es.assign(costs, 3)
+    assert sorted(sum(a, [])) == list(range(7)) and a == es.assign(costs, 3)
+    loads = [sum(costs[i] for i in g) for g in a]
+    assert max(loads) - min(loads) <= max(costs)
+
+
+def brute_split(mx, seq, nt):
+    ref = mx.brute(seq)
+    sy = mx.sy
+    F, _ = mx.rows(seq)
+    K = np.eye(F.shape[0]) + sy.s * F @ sy.G1 @ F.T
+    B = F @ sy.G1 @ sy.Fq.T
+    post = np.diag(sy.Gq) - sy.s * np.einsum("ij,ij->j", B, np.linalg.solve(K, B))
+    mask = es.window_split(nt, NQ, NTQ)
+    return ref, es.split_metrics(mx.q_true, ref["q"], post, np.diag(sy.Gq), mask)
+
+
+@pytest.mark.parametrize("variant", list(VARIANTS))
+def test_evaluate_matches_brute_force(mixed, variant):
+    mx = mixed[variant]
+    nt = mx.sy.nt
+    seq = [5, 2, N + 7, 9, 0, N + 0, 11]
+    d = {"name": "x", "seq": seq, "record": [2, 4, 7], "solve": [4, 7], "keep_q": True}
+    res, ys, extra, qd = es.evaluate(mx.ops(), d)
+    assert [r["k_channels"] for r in res["records"]] == [2, 4, 7] and not extra
+    for r in res["records"]:
+        ref, sp = brute_split(mx, seq[: r["k_channels"]], nt)
+        for o in ("doptimal", "aqoi", "qoi"):
+            assert rel(r[o], ref[o]) < 1e-9
+        assert abs(r["qerr_noisy"] - ref["qerr"][0]) < 1e-10
+        for key, v in sp.items():
+            assert abs(r[key] - v) < 1e-9, key
+        assert ("qerr_fc_noisy" in r) == (nt < NTQ)
+    for kp in (4, 7):
+        yref = mx.brute(seq[:kp])["y"]
+        assert np.allclose(ys[kp], yref, rtol=1e-9, atol=1e-11 * np.abs(yref).max())
+        assert np.allclose(res["qerr_from_y"][str(kp)], mx.brute(seq[:kp])["qerr"], atol=1e-10)
+    ref = mx.brute(seq)
+    assert np.allclose(qd["q_map"], ref["q"], rtol=1e-9, atol=1e-12)
+
+
+@pytest.mark.parametrize("variant", list(VARIANTS))
+def test_evaluate_velocity_eliminated_design(mixed, variant):
+    """A PV design (velocity at the design sensors, eliminated exactly) equals the explicit
+    joint design; its y holds the velocity rows too."""
+    mx = mixed[variant]
+    nt = mx.sy.nt
+    S = [7, 2, 10, 4]
+    d = {"name": "pv", "seq": S, "vcond": sorted(S), "record": "all", "solve": "last"}
+    res, ys, extra, _ = es.evaluate(mx.ops(), d)
+    explicit = [N + j for j in sorted(S)] + S
+    for k, r in enumerate(res["records"], 1):
+        ref, sp = brute_split(mx, [N + j for j in sorted(S)] + S[:k], nt)
+        for o in ("doptimal", "aqoi", "qoi", "qvar"):
+            v = ref[o] if o != "qvar" else 1 - mx.sy.s * ref["aqoi"] / np.trace(mx.sy.Gq)
+            assert rel(r[o], v) < 1e-9, (k, o)
+        assert abs(r["qerr_clean"] - ref["qerr"][1]) < 1e-10
+        for key, v in sp.items():
+            assert abs(r[key] - v) < 1e-9, key
+    yref = mx.brute(explicit)["y"]
+    ch, yv = extra[len(S)]
+    assert ch == [N + j for j in sorted(S)]
+    assert np.allclose(yv, yref[: len(S) * nt], rtol=1e-9, atol=1e-11 * np.abs(yref).max())
+    assert np.allclose(ys[len(S)], yref[len(S) * nt :], rtol=1e-9, atol=1e-11 * np.abs(yref).max())
+    # velocity lost at some sensors, pressure everywhere (sensor-loss "vfail")
+    keep = [2, 10]
+    res, _, _, _ = es.evaluate(mx.ops(), {"name": "vf", "seq": S, "vcond": keep, "record": "last"})
+    ref = mx.brute([N + j for j in keep] + S)
+    assert rel(res["records"][-1]["aqoi"], ref["aqoi"]) < 1e-9
+    assert abs(res["records"][-1]["qerr_noisy"] - ref["qerr"][0]) < 1e-10
+
+
+def test_reverse_order_gives_top_r_removals(mixed):
+    mx = mixed["lag_trunc"]
+    S = [3, 8, 1, 10, 6, 0]
+    res, _, _, _ = es.evaluate(mx.ops(), {"name": "top", "seq": S[::-1], "record": [len(S) - r for r in (1, 2, 4)]})
+    for r, rec in zip((4, 2, 1), res["records"]):
+        ref = mx.brute(S[r:])
+        assert rel(rec["doptimal"], ref["doptimal"]) < 1e-9 and abs(rec["qerr_noisy"] - ref["qerr"][0]) < 1e-10
+
+
+# ---------------------------------------------------------------------------------------------
+def test_random_subsets_and_draws_are_fixed():
+    a, b = ss.random_subsets(n=5, size=175), ss.random_subsets(n=5, size=175)
+    assert np.array_equal(a, b) and a.shape == (5, 175)
+    for row in a:
+        assert len(set(row.tolist())) == 175 and row.min() >= 0 and row.max() < 600 and np.all(np.diff(row) > 0)
+    assert not np.array_equal(a[0], a[1])
+    d = ss.loss_draws()
+    assert set(d) == set(ss.R_LOSS)
+    for r, D in d.items():
+        assert D.shape == (ss.N_DRAWS, r) and all(len(set(x)) == r and max(x) < 175 for x in D.tolist())
+    assert np.array_equal(d[40], ss.loss_draws()[40])
+
+
+@pytest.fixture
+def designs_dir(tmp_path):
+    rng = np.random.default_rng(1)
+    names = ["uniform175"] + [f"{o}_{t}" for o in ss.OBJS for t in ss.TAGS]
+    for nm in names:
+        S = rng.choice(600, 175, replace=False)
+        np.savetxt(tmp_path / f"{nm}.txt", np.stack([S, np.arange(175)], 1), fmt="%d")
+    return str(tmp_path)
+
+
+def test_design_lists(designs_dir):
+    S = ss.order("aqoi_lag_nt420_VP", designs_dir)
+    kd = {d["name"]: d for d in ss.k_designs("lag_nt420_VP", designs_dir)}
+    d = kd["k_aqoi_lag_nt420_VP"]
+    assert d["setup"] == "lag_nt420" and d["seq"][:4] == [S[0], 600 + S[0], S[1], 600 + S[1]]
+    assert d["record"][-1] == 350 and d["solve"] == [2 * k for k in ss.KS]
+    assert ss.k_designs("eul_nt256", designs_dir)[0]["record"] == "all"
+    draws = ss.loss_draws()
+    ld = ss.loss_designs("eul_nt256_VP", designs_dir, draws)
+    by = {d["name"]: d for d in ld}
+    base = ss.order("doptimal_eul_nt256_VP", designs_dir)
+    x = by["l_eul_nt256_VP_doptimal_rand_r10_03"]
+    lost = set(np.sort(base)[draws[10][3]].tolist())
+    assert len(x["seq"]) == 165 and x["seq"] == [c for c in base if c not in lost] and x["vcond"] == sorted(x["seq"])
+    v = by["l_eul_nt256_VP_doptimal_vfail_r10_03"]
+    assert v["seq"] == base and v["vcond"] == sorted(x["seq"])
+    assert by["l_eul_nt256_VP_aqoi_top_r5"]["seq"] == ss.order("aqoi_eul_nt256_VP", designs_dir)[5:]
+    adhoc = [by[f"l_eul_nt256_VP_adhoc175_rand_r5_{j:02d}"]["seq"] for j in range(3)]
+    ldP = {d["name"]: d for d in ss.loss_designs("lag_nt420", designs_dir, draws)}
+    assert [ldP[f"l_lag_nt420_adhoc175_rand_r5_{j:02d}"]["seq"] for j in range(3)] == adhoc  # same draws
+    top = ldP["l_lag_nt420_aqoi_top"]
+    assert top["seq"] == ss.order("aqoi_lag_nt420", designs_dir)[::-1] and top["record"] == [170, 165, 155, 135]
+    assert "vcond" not in top
+    w = ss.window_designs("eul", designs_dir)
+    assert len(w) == len(ss.WINDOWS) * 6 * 2
+    wd = {d["name"]: d for d in w}
+    assert wd["w_eul_T90_PV_aqoi256"]["seq"] == ss.order("aqoi_eul_nt256_VP", designs_dir)
+    assert wd["w_eul_T90_PV_aqoi256"]["setup"] == "eul_nt90" and wd["w_eul_T90_P_all600"]["seq"] == list(range(600))
+    c = ss.continue_spec("lag_nt420", designs_dir)
+    assert c["groups"][0]["forced"] == ss.order("aqoi_lag_nt420", designs_dir)
+
+
+# ---------------------------------------------------------------------------------------------
+def alpha_ops(mx, alpha):
+    sy = mx.sy
+    return co.DenseOps(sy.C, sy.B, n=N, nt=sy.nt, s=sy.s, a=sy.a - sy.rg * sy.gamma[:, :, None], gamma=sy.gamma,
+                       aq=sy.aq, Gq=sy.Gq, data_p=mx.dp, data_v=mx.dv, q_true=mx.q_true, vel_noise_ratio=alpha)
+
+
+def brute_alpha(mx, seq, alpha):
+    """Dense posterior with noise covariance blockdiag(I, alpha I) on the (pressure, velocity) rows:
+    whitened rows W F, W d with W = 1 (pressure) or alpha^-1/2 (velocity)."""
+    sy = mx.sy
+    F, d = mx.rows(seq)
+    wv = np.concatenate([np.full(sy.nt, 1.0 if c < N else alpha ** -0.5) for c in seq])
+    F, d = F * wv[:, None], d * wv[:, None]
+    K = np.eye(F.shape[0]) + sy.s * F @ sy.G1 @ F.T
+    B = F @ sy.G1 @ sy.Fq.T
+    red = B.T @ np.linalg.solve(K, B)
+    y = np.linalg.solve(K, d)
+    q = sy.s * B.T @ y
+    m = sy.s * sy.G1 @ F.T @ y  # parameter MAP
+    # the same MAP from the unwhitened rows: m = s G1 F^T (W y)
+    m2 = sy.s * sy.G1 @ mx.rows(seq)[0].T @ (wv[:, None] * y)
+    assert np.allclose(m, m2)
+    return dict(doptimal=np.linalg.slogdet(K)[1], aqoi=np.trace(red),
+                qoi=np.linalg.slogdet(sy.Gq)[1] - np.linalg.slogdet(sy.Gq - sy.s * red)[1], y=y, q=q,
+                qerr=np.linalg.norm(mx.q_true[:, None] - q, axis=0) / np.linalg.norm(mx.q_true), wv=wv)
+
+
+@pytest.mark.parametrize("variant", list(VARIANTS))
+@pytest.mark.parametrize("alpha", [0.0154, 3.0])
+def test_velocity_noise_ratio_matches_brute_force(mixed, variant, alpha):
+    import block_greedy as bg
+    import velocity_cond as vc
+
+    mx = mixed[variant]
+    nt = mx.sy.nt
+    seq = [N + 3, 5, 2, N + 7, N + 5, 9, 0, N + 0, 11]
+    st = bg.BlockGreedy(alpha_ops(mx, alpha), list(range(2 * N)), kmax=len(seq))
+    recs = bg.run_sequence(st, forced=seq)
+    for k, r in enumerate(recs, 1):
+        ref = brute_alpha(mx, seq[:k], alpha)
+        for o in ("doptimal", "aqoi", "qoi"):
+            assert rel(r[o], ref[o]) < 1e-9, (k, o)
+        assert abs(r["qerr_noisy"] - ref["qerr"][0]) < 1e-9
+    ys = st.solve_prefixes([len(seq)])
+    ref = brute_alpha(mx, seq, alpha)
+    assert np.allclose(ys[len(seq)], ref["y"], rtol=1e-9, atol=1e-11 * np.abs(ref["y"]).max())
+    # greedy picks among all channels
+    st = bg.BlockGreedy(alpha_ops(mx, alpha), list(range(2 * N)), kmax=5)
+    got = [r["channel"] for r in bg.run_sequence(st, objective="aqoi", candidates=list(range(2 * N)), budget=5)]
+    want = []
+    for _ in range(5):
+        sc = [(brute_alpha(mx, want + [c], alpha)["aqoi"], -c) for c in range(2 * N) if c not in want]
+        want.append(-max(sc)[1])
+    assert got == want
+    # velocity eliminated exactly (PV designs), with its velocity-row solution
+    S = [7, 2, 10, 4]
+    res, ys, extra, _ = es.evaluate(alpha_ops(mx, alpha), {"name": "pv", "seq": S, "vcond": sorted(S),
+                                                           "record": "last", "solve": "last"})
+    explicit = [N + j for j in sorted(S)] + S
+    ref = brute_alpha(mx, explicit, alpha)
+    for o in ("doptimal", "aqoi", "qoi"):
+        assert rel(res["records"][-1][o], ref[o]) < 1e-9
+    assert abs(res["records"][-1]["qerr_clean"] - ref["qerr"][1]) < 1e-9
+    ch, yv = extra[len(S)]
+    assert np.allclose(yv, ref["y"][: len(S) * nt], rtol=1e-9, atol=1e-11 * np.abs(ref["y"]).max())
+    assert isinstance(vc.VelocityConditioned(alpha_ops(mx, alpha), S), vc.VelocityConditioned)
+
+
+def test_velocity_noise_ratio_one_is_identity(mixed):
+    """alpha = 1 leaves every operator block, value and solution bit-identical to the default."""
+    import block_greedy as bg
+
+    mx = mixed["lag_trunc"]
+    o0, o1 = mx.ops(), alpha_ops(mx, 1.0)
+    cols = [1, 4, N + 0, N + 4]
+    for c in (4, N + 4):
+        assert torch_equal(o0.k_rows(c, cols), o1.k_rows(c, cols))
+    assert torch_equal(o0.k_diag(cols), o1.k_diag(cols)) and torch_equal(o0.b_rows(cols), o1.b_rows(cols))
+    assert np.array_equal(o0.data_v, o1.data_v)
+    seq = [N + 3, 5, N + 7, 0]
+    r0 = bg.run_sequence(bg.BlockGreedy(o0, sorted(seq), kmax=4), forced=seq)
+    r1 = bg.run_sequence(bg.BlockGreedy(o1, sorted(seq), kmax=4), forced=seq)
+    for a, b in zip(r0, r1):
+        assert all(a[k] == b[k] for k in ("doptimal", "aqoi", "qoi", "qerr_noisy", "qerr_clean"))
+
+
+def torch_equal(a, b):
+    import torch
+
+    return bool(torch.equal(a, b))
+
+
+def test_param_error_scales_whitened_velocity_rows():
+    import param_error as pe
+
+    y = np.arange(1.0, 2 * 3 * 2 + 1).reshape(2, 3, 2)  # 2 channels (pressure 5, velocity 600 + 7), nt 3, 2 rhs
+    base = dict(nt=3, channels=np.array([5, 607]), y=y, lag=False)
+    Xp1, Y1 = pe.build_inputs([dict(base)])
+    Xp2, Y2 = pe.build_inputs([dict(base, vw=0.0154 ** -0.5)])
+    assert np.array_equal(Xp1, Xp2)
+    assert np.allclose(Y2[:, 7, :3], 0.0154 ** -0.5 * Y1[:, 7, :3]) and np.abs(Y1[:, 7, :3]).sum() > 0
+
+
+def test_collect_percentile_and_dedupe(tmp_path):
+    import sweep_collect as sc
+
+    pc, z = sc.pct_z(1.0, [0.0, 2.0, 3.0, 4.0], lower_better=True)
+    assert pc == 75.0 and abs(z - (1.0 - 2.25) / np.std([0, 2, 3, 4], ddof=1)) < 1e-12
+    pc, _ = sc.pct_z(1.0, [0.0, 1.0, 2.0, 3.0], lower_better=False)
+    assert pc == 37.5  # better than 1 of 4, tied with 1
+    assert sc.pct_z(float("nan"), [1.0], True) == (None, None)
+    p = tmp_path / "results_g0.jsonl"
+    p.write_text('{"name": "a", "v": 1}\n{"name": "b", "v": 2}\n{"name": "a", "v": 3}\n{"name": "c", "v"\n')
+    rows = sc.read_jsonl([str(p)])
+    assert set(rows) == {"a", "b"} and rows["a"]["v"] == 1
