@@ -36,6 +36,48 @@ import select_velocity as sv  # noqa: E402
 from certify_designs import files  # noqa: E402
 
 
+def strip_terms(strip, b, B, nt, t, BtZ):
+    """Sensor b's row strip of Kt^-1 (nt, N): returns Z_b = (Kt^-1 B)_b and the D gradient
+    (nt - tr (Kt^-1)_bb) / t, and accumulates B_b^T Z_b into BtZ (sum over b: B^T Kt^-1 B)."""
+    Zb = strip @ B
+    gD = (nt - float(strip[:, b * nt:(b + 1) * nt].diagonal().sum())) / t
+    BtZ.addmm_(B[b * nt:(b + 1) * nt].T, Zb)
+    return Zb, gD
+
+
+def goal_terms(BtZ, Gq, Z, t, s):
+    """Goal-A / goal-D values at w = t 1 and their gradients from B^T Kt^-1 B and the Z_b (dict b -> Z_b)."""
+    dev = BtZ.device
+    BtZ = 0.5 * (BtZ + BtZ.T)  # = B^T Kt^-1 B
+    Gq = 0.5 * (Gq + Gq.T)
+    fA = t * float(BtZ.diagonal().sum())
+    Gp = Gq - (t * s) * BtZ
+    Lq = torch.linalg.cholesky(Gq)
+    Lp = torch.linalg.cholesky(Gp)
+    fD_goal = float(2 * torch.log(Lq.diagonal()).sum() - 2 * torch.log(Lp.diagonal()).sum())
+    gA, gQ = {}, {}
+    for b, Zb in Z.items():
+        Zb = Zb.to(dev)
+        gA[b] = float((Zb ** 2).sum())
+        gQ[b] = s * float((torch.linalg.solve_triangular(Lp, Zb.T, upper=False) ** 2).sum())
+    return fA, fD_goal, gA, gQ
+
+
+def spread_bounds(G, fA, fD_goal, t, k):
+    """Output blocks (aqoi, qoi, doptimal, grads) from the gradient arrays G[objective] (length n)."""
+    n = len(G["doptimal"])
+    w = np.full(n, t)
+    if abs(w.sum() - k) > 1e-9 * k:
+        raise SystemExit("t n != k")
+    return dict(aqoi=dict(f_w=fA, FW_bound=cert.frank_wolfe_bound(fA, G["aqoi"], w, k),
+                          grad_min=float(G["aqoi"].min()), grad_max=float(G["aqoi"].max())),
+                qoi=dict(f_w=fD_goal, FW_bound=cert.frank_wolfe_bound(fD_goal, G["qoi"], w, k),
+                         grad_min=float(G["qoi"].min()), grad_max=float(G["qoi"].max())),
+                doptimal=dict(grad_min=float(G["doptimal"].min()), grad_max=float(G["doptimal"].max()),
+                              topk_minus_mean=float(cert.topk_sum(G["doptimal"], k) - t * G["doptimal"].sum())),
+                grads={key: v.tolist() for key, v in G.items()})
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--kinv", required=True)
@@ -102,46 +144,24 @@ def main():
         while done < mv.nbytes:
             done += os.preadv(fd, [mv[done:done + (1 << 30)]], base + done)
         strip = torch.from_numpy(buf).to(dev)  # rows of sensor b
-        Zb = strip @ B  # (Kt^-1 B)_b
-        gD[b] = (nt - float(strip[:, b * nt:(b + 1) * nt].diagonal().sum())) / t
-        BtZ.addmm_(B[b * nt:(b + 1) * nt].T, Zb)
+        Zb, gD[b] = strip_terms(strip, b, B, nt, t, BtZ)
         Z[b] = Zb.cpu()
         if rank == 0 and j % 10 == 0:
             log(f"strip {j + 1}/{len(mine)}")
     os.close(fd)
     comm.Allreduce(MPI.IN_PLACE, BtZ_h := BtZ.cpu().numpy(), op=MPI.SUM)
     BtZ = torch.from_numpy(BtZ_h).to(dev)
-    BtZ = 0.5 * (BtZ + BtZ.T)  # = B^T Kt^-1 B
     with h5py.File(sv.FILES + "/Kq_prior_4.h5", "r") as h:
         Gq = torch.as_tensor(h["mat"][:].reshape(nqt, nqt), dtype=torch.float64, device=dev)
-    Gq = 0.5 * (Gq + Gq.T)
-    fA = t * float(BtZ.diagonal().sum())
-    Gp = Gq - (t * s) * BtZ
-    Lq = torch.linalg.cholesky(Gq)
-    Lp = torch.linalg.cholesky(Gp)
-    fD_goal = float(2 * torch.log(Lq.diagonal()).sum() - 2 * torch.log(Lp.diagonal()).sum())
-    gA, gQ = {}, {}
-    for b, Zb in Z.items():
-        Zb = Zb.to(dev)
-        gA[b] = float((Zb ** 2).sum())
-        gQ[b] = s * float((torch.linalg.solve_triangular(Lp, Zb.T, upper=False) ** 2).sum())
+    fA, fD_goal, gA, gQ = goal_terms(BtZ, Gq, Z, t, s)
     allg = comm.gather((gD, gA, gQ), root=0)
     if rank == 0:
         G = {key: np.full(n, np.nan) for key in ("doptimal", "aqoi", "qoi")}
         for dd, aa, qq in allg:
             for b in dd:
                 G["doptimal"][b], G["aqoi"][b], G["qoi"][b] = dd[b], aa[b], qq[b]
-        w = np.full(n, t)
-        if abs(w.sum() - k) > 1e-9 * k:
-            raise SystemExit("t n != k")
         res = dict(tag=args.tag, t=t, n=n, nt=nt, kinv=args.kinv, seconds=round(time.time() - t00, 1),
-                   aqoi=dict(f_w=fA, FW_bound=cert.frank_wolfe_bound(fA, G["aqoi"], w, k),
-                             grad_min=float(G["aqoi"].min()), grad_max=float(G["aqoi"].max())),
-                   qoi=dict(f_w=fD_goal, FW_bound=cert.frank_wolfe_bound(fD_goal, G["qoi"], w, k),
-                            grad_min=float(G["qoi"].min()), grad_max=float(G["qoi"].max())),
-                   doptimal=dict(grad_min=float(G["doptimal"].min()), grad_max=float(G["doptimal"].max()),
-                                 topk_minus_mean=float(cert.topk_sum(G["doptimal"], k) - t * G["doptimal"].sum())),
-                   grads={key: v.tolist() for key, v in G.items()})
+                   **spread_bounds(G, fA, fD_goal, t, k))
         json.dump(res, open(args.out, "w"))
         log(json.dumps({key: res[key] for key in ("aqoi", "qoi", "doptimal")}))
 

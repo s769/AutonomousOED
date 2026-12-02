@@ -15,6 +15,8 @@ Conventions (all verified numerically against existing Cascadia files, 2026-11-2
 * aq[q,j,lag] = cov(qoi_q(t'+lag), velocity_j(t')), zero for lag<0.
 * Prior is white in time: cov(velocity_j(t), velocity_j'(t')) = Gamma_red[j,j'] * delta_tt'.
 """
+import multiprocessing as mp
+
 import numpy as np
 import h5py
 
@@ -175,3 +177,51 @@ def paired_row_block(cpp, a_x, gamma, i, nt):
     out[nt:, :, :nt] = toeplitz_lower(a_x[:, i, :], nt, nt).transpose(2, 0, 1)   # [t, j, s]  = a[j,i,s-t]
     out[nt:, :, nt:] = gamma[i][None, :, None] * np.eye(nt, dtype=cpp.dtype)[:, None, :]
     return out
+
+
+# ---------------------------------------------------------------------------------------------
+# eval_design.py helpers (K row strips through a process pool; velocity-row whitening)
+# ---------------------------------------------------------------------------------------------
+def read_k_strip(i, cols, nt, path, two_d, nt_file=420, ns=600):
+    """Row strip of sensor i restricted to the sensors `cols` (in the given order) and the leading nt
+    steps of every block: shape (nt, len(cols)*nt), sensor-major (column a*nt + l = sensor cols[a], step l).
+    two_d: 2-D ``K_matrix`` chunked (nt_file, nt_file) -- only the design's column blocks are read;
+    else AutInv flat ``mat`` (rows contiguous, the whole strip is read and the columns picked in memory).
+    Workers return only these columns: returning the full 600-sensor strip (850 MB at nt = 420) sent
+    3.4x the data through the pool pipe and, for the 2-D file, read 3.4x the chunks from Lustre.
+    On a GPU node (32 cores, 224 GiB cgroup cap that also counts page cache) the old full-strip
+    read of the 2-D file took ~700 s per 175-sensor design; this one takes ~120 s."""
+    N = ns * nt_file
+    if two_d:
+        out = np.empty((nt, len(cols) * nt))
+        with h5py.File(path, "r") as h:
+            d = h["K_matrix"]
+            for a, j in enumerate(cols):
+                out[:, a * nt:(a + 1) * nt] = d[i * nt_file:i * nt_file + nt, j * nt_file:j * nt_file + nt]
+        return out
+    with h5py.File(path, "r") as h:
+        blk = h["mat"][(i * nt_file) * N:(i * nt_file + nt) * N]
+    return np.ascontiguousarray(blk.reshape(nt, ns, nt_file)[:, cols, :nt]).reshape(nt, len(cols) * nt)
+
+
+def pool_k_rows(K, S, nt, workers, reader, log=None):
+    """Fill K[:len(S)*nt, :len(S)*nt] row strip by row strip; reader(i) -> (nt, len(S)*nt) for sensor i,
+    run in a fork pool, results placed in the order of S."""
+    k = len(S)
+    with mp.get_context("fork").Pool(workers) as pool:
+        for a, blk in enumerate(pool.imap(reader, list(map(int, S)), chunksize=1)):
+            K[a * nt:(a + 1) * nt, :k * nt] = blk
+            if log is not None and ((a + 1) % 25 == 0 or a + 1 == k):
+                log(a + 1)
+
+
+def whiten_velocity_rows(K, B, d, r0, alpha):
+    """Noise blockdiag(I, alpha I) -> I, in place: rows/columns r0: of K (noise-free covariance), rows r0: of
+    B and of every data vector in the dict d are scaled by alpha^-1/2 (no-op for alpha == 1)."""
+    if alpha != 1.0:
+        w = alpha ** -0.5
+        K[r0:, :] *= w
+        K[:, r0:] *= w
+        B[r0:] *= w
+        for key in d:
+            d[key][r0:] *= w
