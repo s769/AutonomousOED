@@ -385,6 +385,7 @@ Fixed on this branch:
 * **`cuda_device.py:49`:** single-device detection now also reads `HIP_VISIBLE_DEVICES` / `ROCR_VISIBLE_DEVICES`
   and tolerates UUID lists.
 * **mpi4py import order** (OLCF): every entry point is started through `frontier/launch.py`.
+* **ROCm GPU linear algebra failures:** `rocm_compat.py`, installed by `frontier/launch.py` (see below).
 * **New options:**
   * `--vel-noise-ratio` in `certify_relax_lower.py`, `certify_udescent.py` and `velocity_all600.py`;
   * `--p-noisy` / `--v-noisy` in `eval_sets.py` and `run_study.py`;
@@ -416,9 +417,13 @@ Flagged; these work as configured in `frontier/*.sbatch`:
   * The `frontier/` scripts do not use `oed_run.py` to launch. On a 64 GB GCD, everything with an estimate
     under ~60 GB fits; see study 1 for the one case that does not.
 * **fp64 linear algebra used:** `cholesky`, `cholesky_ex` (batched), `solve_triangular`, `slogdet`,
-  `lu_factor` / `lu_solve`, `cholesky_solve`, `eigvalsh`, and `torch.fft.rfft` / `irfft`. All have ROCm GPU
-  backends (rocSOLVER / hipSOLVER / MAGMA, rocFFT). `00_validate`'s self-test checks each against the CPU at
-  block-row sizes. Their speed on ROCm is UNVERIFIED.
+  `lu_factor` / `lu_solve`, `linalg.solve`, `cholesky_solve`, `cholesky_inverse`, `eigvalsh`, and
+  `torch.fft.rfft` / `irfft`. With torch 2.10.0+rocm7.1, `solve_triangular` (hipBLAS trsm, also inside
+  `lu_solve` / `linalg.solve`), batched LU, and potrs (`cholesky_solve` / `cholesky_inverse`) with more than
+  ~2 GiB of right-hand side per matrix fail on the GPU beyond small sizes. `rocm_compat.py` replaces them
+  (blocked trsm from GEMMs and inverted 128 x 128 diagonal blocks; LU solves from that trsm; potrs on column
+  chunks); `launch.py` and the self-test install it, `AOED_ROCM_COMPAT=0` disables it. `00_validate`'s
+  self-test checks every routine against the CPU at block-row and production sizes.
 * **Not used** by the study code: cupy, pynvml, `torch.backends.cuda.*`, TF32, `torch.compile`, GPU-aware
   MPI. Every MPI buffer is host numpy (`block_greedy.py:155-168`), and no file is opened with `driver="mpio"`,
   so serial h5py is enough.

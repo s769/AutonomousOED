@@ -33,6 +33,10 @@ aoed_log "1. synthetic self-test on one GCD"
   aoed_srun_n 1 1 $AOED_PY frontier/validate.py selftest --status "$V/selftest.status" > "$V/selftest.log" 2>&1
 tail -2 "$V/selftest.log"
 
+aoed_log "1b. GPU binding: one device per rank, distinct devices on a node"
+aoed_srun 1 $AOED_PY frontier/tools/gpu_binding_check.py --status "$V/binding.status" > "$V/binding.log" 2>&1
+cat "$V/binding.log"
+
 aoed_log "2. eval_sets at alpha = 1 and 0.0154"
 AOED_NO_MPI_PREIMPORT=1 python -u frontier/validate.py specs --ref "$REF" --out "$V"
 for a in 1 0.0154; do
@@ -53,6 +57,7 @@ aoed_log "4. compare with the Perlmutter references"
 AOED_NO_MPI_PREIMPORT=1 python -u frontier/validate.py compare --ref "$REF" --dir "$V"
 rc=$?
 grep -q "0 problems" "$V/transfer_check.txt" || { aoed_log "transfer check FAILED (see $V/transfer_check.txt)"; rc=1; }
+[ "$(cat "$V/binding.status" 2>/dev/null)" = PASS ] || { aoed_log "GPU binding check FAILED (see $V/binding.log)"; rc=1; }
 [ $rc -eq 0 ] && aoed_done validate
 aoed_log "exit $rc"
 exit $rc

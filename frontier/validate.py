@@ -38,9 +38,13 @@ def selftest(device):
     if device == "cuda" and not torch.cuda.is_available():
         print("FAIL: no GPU visible to torch (torch.cuda.is_available() is False)")
         return 1
+    import rocm_compat
+
+    shim = rocm_compat.install()  # also when run without launch.py
+    print(f"rocm_compat shim active: {shim}")
     dev = torch.device(device)
     info = {"torch": torch.__version__, "hip": getattr(torch.version, "hip", None), "cuda": torch.version.cuda,
-            "device": str(dev)}
+            "device": str(dev), "rocm_compat": shim}
     if dev.type == "cuda":
         p = torch.cuda.get_device_properties(dev)
         info.update(name=p.name, total_GB=round(p.total_memory / 1e9, 2), count=torch.cuda.device_count())
@@ -97,6 +101,11 @@ def selftest(device):
         hb.copy_(torch.arange(1 << 20, dtype=f64))
         check("pinned host copy", float((hb.to(dev, non_blocking=True).cpu() - hb).abs().max()), 0)
     print(f"  linear algebra checks {time.time() - t0:.1f}s", flush=True)
+    if dev.type == "cuda":
+        t0 = time.time()
+        big_linalg_checks(dev, check)
+        torch.cuda.empty_cache()
+        print(f"  production-size linear algebra checks {time.time() - t0:.1f}s", flush=True)
 
     # 2. greedy engines on the GPU against dense brute force (the synthetic problems of the unit tests)
     import select_velocity as sv
@@ -132,6 +141,151 @@ def selftest(device):
             check(f"block_greedy {variant} {obj}: realised QoI error", abs(recs[-1]["qerr_noisy"] - ref["qerr"][0]), 1e-9)
     print("SELFTEST", "PASS" if not fails else f"FAIL ({len(fails)}): {fails}")
     return 0 if not fails else 1
+
+
+def big_linalg_checks(dev, check):
+    """GPU against CPU at production-like sizes, where the ROCm trsm / batched getrf / potrs fail natively
+    (see rocm_compat.py).  Wide right-hand sides are compared on column subsets (columns are independent)."""
+    import torch
+
+    f64, f32 = torch.float64, torch.float32
+    g = torch.Generator().manual_seed(1)
+    gg = torch.Generator(device=dev).manual_seed(1)
+
+    def err(x, ref):
+        return float((x.cpu() - ref).abs().max() / ref.abs().max())
+
+    def chol(shape, n, dt=f64):  # Cholesky factor of a well-conditioned SPD matrix, on the GPU
+        G = torch.randn(shape + (n, n), generator=gg, dtype=dt, device=dev)
+        A = G @ G.mT / n
+        A.diagonal(dim1=-2, dim2=-1).add_(1.0)
+        del G
+        return torch.linalg.cholesky(A)
+
+    def rhs(shape, dt=f64):
+        return torch.randn(shape, generator=g, dtype=dt)
+
+    st = torch.linalg.solve_triangular
+    # large non-batched factor, the four forms used in the repository
+    L = chol((), 8000)
+    Lc = L.cpu()
+    B = rhs((8000, 2000))
+    Bg = B.to(dev)
+    check("solve_triangular n=8000 lower, 2000 rhs", err(st(L, Bg, upper=False), st(Lc, B, upper=False)), 1e-11)
+    check("solve_triangular n=8000 upper (L^T view)", err(st(L.mT, Bg, upper=True), st(Lc.mT, B, upper=True)), 1e-11)
+    X = Bg.clone()
+    st(L, X, upper=False, out=X)
+    check("solve_triangular n=8000 in place (out=B)", err(X, st(Lc, B, upper=False)), 1e-11)
+    U = (Lc / Lc.diagonal()).mT.contiguous()  # unit upper factor; its stored diagonal (1) is overwritten below
+    U.diagonal().fill_(3.0)
+    Ug = U.to(dev)
+    check("solve_triangular n=8000 right, upper, unitriangular",
+          err(st(Ug, Bg.T, upper=True, left=False, unitriangular=True),
+              st(U, B.T, upper=True, left=False, unitriangular=True)), 1e-11)
+    B32 = B.float()
+    check("solve_triangular n=8000 fp32",
+          err(st(L.float(), B32.to(dev), upper=False), st(Lc.float(), B32, upper=False)), 1e-5)
+    del L, Lc, X, U, Ug, Bg
+    # batched factors of one block row (nt = 420)
+    L = chol((600,), 420)
+    Lc = L.cpu()
+    B = rhs((600, 420, 64))
+    check("solve_triangular batched (600,420,420), 64 rhs", err(st(L, B.to(dev), upper=False), st(Lc, B, upper=False)),
+          1e-11)
+    check("solve_triangular batched (600,420,420) right, upper",
+          err(st(L.mT, B.mT.to(dev), upper=True, left=False), st(Lc.mT, B.mT, upper=True, left=False)), 1e-11)
+    L, Lc = L[:24].contiguous(), Lc[:24].contiguous()
+    B = rhs((24, 420, 20000))
+    check("solve_triangular batched (24,420,420), 20000 rhs", err(st(L, B.to(dev), upper=False), st(Lc, B, upper=False)),
+          1e-11)
+    B = rhs((24, 420, 2000), f32)
+    check("solve_triangular batched fp32", err(st(L.float(), B.to(dev), upper=False), st(Lc.float(), B, upper=False)),
+          1e-5)
+    B = rhs((24, 420, 500))
+    check("solve_triangular broadcast A (420,420), B (24,420,500)",
+          err(st(L[3], B.to(dev), upper=False), st(Lc[3], B, upper=False)), 1e-11)
+    check("solve_triangular broadcast A (24,420,420), B (420,500)",
+          err(st(L, B[0].to(dev), upper=False), st(Lc, B[0], upper=False)), 1e-11)
+    Bg = torch.randn(420, 250000, generator=gg, dtype=f64, device=dev)
+    X = st(L[0], Bg, upper=False)
+    cols = torch.arange(0, 250000, 97)
+    check("solve_triangular (420,420), 250000 rhs", err(X[:, cols], st(Lc[0], Bg[:, cols].cpu(), upper=False)), 1e-11)
+    del X, Bg
+    # cholesky_solve with more than 2 GiB of right-hand side (native potrs fails there)
+    Bg = torch.randn(420, 700000, generator=gg, dtype=f64, device=dev)
+    X = torch.cholesky_solve(Bg, L[0])
+    cols = torch.arange(0, 700000, 211)
+    check("cholesky_solve (420,420), 700000 rhs", err(X[:, cols], torch.cholesky_solve(Bg[:, cols].cpu(), Lc[0])), 1e-11)
+    del X, Bg
+    # batched LU of general matrices
+    M = rhs((24, 420, 420)) + 30.0 * torch.eye(420, dtype=f64)
+    Mg = M.to(dev)
+    B = rhs((24, 420, 50))
+    LU, piv = torch.linalg.lu_factor(Mg)
+    check("lu_factor / lu_solve batched (24,420,420)",
+          err(torch.linalg.lu_solve(LU, piv, B.to(dev)), torch.linalg.solve(M, B)), 1e-10)
+    check("lu_solve batched adjoint", err(torch.linalg.lu_solve(LU, piv, B.to(dev), adjoint=True),
+                                          torch.linalg.solve(M.mT, B)), 1e-10)
+    sg, lg = torch.linalg.slogdet(Mg)
+    sc, lc = torch.linalg.slogdet(M)
+    check("slogdet batched (24,420,420): sign", float((sg.cpu() != sc).sum()), 0)
+    check("slogdet batched (24,420,420): log|det|", float(((lg.cpu() - lc).abs() / lc.abs()).max()), 1e-12)
+    check("linalg.solve batched, vector rhs", err(torch.linalg.solve(Mg, B[:, :, 0].to(dev)),
+                                                   torch.linalg.solve(M, B[:, :, 0])), 1e-10)
+    M = rhs((600, 420, 420)) + 30.0 * torch.eye(420, dtype=f64)
+    B = rhs((600, 420, 8))
+    check("linalg.solve batched (600,420,420)", err(torch.linalg.solve(M.to(dev), B.to(dev)), torch.linalg.solve(M, B)),
+          1e-10)
+    del M, B, Mg, LU, piv, L, Lc
+    M = rhs((8000, 8000)) + 200.0 * torch.eye(8000, dtype=f64)
+    B = rhs((8000, 2000))
+    check("linalg.solve n=8000, 2000 rhs", err(torch.linalg.solve(M.to(dev), B.to(dev)), torch.linalg.solve(M, B)), 1e-10)
+    LU, piv = torch.linalg.lu_factor(M.to(dev))
+    check("lu_factor / lu_solve n=8000", err(torch.linalg.lu_solve(LU, piv, B.to(dev)), torch.linalg.solve(M, B)), 1e-10)
+    del M, B, LU, piv
+    # sizes that are multiples of 128 (nt = 256 windows; a factor of 32 blocks of 420 = 13440 = 105 * 128)
+    for nb_ in (16, 600):
+        G = torch.randn(nb_, 256, 256, generator=g, dtype=f64)
+        A = G @ G.mT / 256 + torch.eye(256, dtype=f64)
+        Lc = torch.linalg.cholesky(A)
+        Lg, inf_ = torch.linalg.cholesky_ex(A.to(dev))
+        check(f"cholesky_ex batched ({nb_},256,256)", err(Lg, Lc) + float(inf_.abs().max()), 1e-12)
+        B = rhs((nb_, 256, 300))
+        check(f"cholesky_solve batched ({nb_},256,256)", err(torch.cholesky_solve(B.to(dev), Lg), torch.cholesky_solve(B, Lc)),
+              1e-11)
+        check(f"solve_triangular batched ({nb_},256,256)", err(st(Lg, B.to(dev), upper=False), st(Lc, B, upper=False)), 1e-11)
+    del G, A, Lc, Lg, B
+    for n_ in (257, 300, 352):  # native batched fp32 potrf fails for these n (rocm_compat loops them)
+        G = torch.randn(16, n_, n_, generator=g, dtype=f64)
+        A = (G @ G.mT / n_ + torch.eye(n_, dtype=f64)).float()
+        Lg, inf_ = torch.linalg.cholesky_ex(A.to(dev))
+        check(f"cholesky_ex batched fp32 (16,{n_},{n_})", err(Lg, torch.linalg.cholesky(A)) + float(inf_.abs().max()), 1e-5)
+    check("cholesky batched fp32 (16,300,300) upper",
+          err(torch.linalg.cholesky(A.to(dev), upper=True), torch.linalg.cholesky(A, upper=True)), 1e-5)
+    del G, A, Lg
+    G = torch.randn(13440, 13440, generator=g, dtype=f64)
+    A = G.to(dev)
+    del G
+    A = A @ A.T / 13440
+    A.diagonal().add_(1.0)
+    Lg = torch.linalg.cholesky(A)
+    Ac = A.cpu()
+    del A
+    Lc = torch.linalg.cholesky(Ac)
+    del Ac
+    check("cholesky n=13440", err(Lg, Lc), 1e-12)
+    B = rhs((13440, 1000))
+    check("cholesky_solve n=13440", err(torch.cholesky_solve(B.to(dev), Lg), torch.cholesky_solve(B, Lc)), 1e-11)
+    check("solve_triangular n=13440", err(st(Lg, B.to(dev), upper=False), st(Lc, B, upper=False)), 1e-11)
+    del Lg, Lc, B
+    # cholesky_inverse of a factor with more than 2 GiB (native potrs on the identity fails there)
+    L = chol((), 17000)
+    X = torch.cholesky_inverse(L)
+    cols = torch.arange(0, 17000, 257)
+    E = torch.zeros(17000, len(cols), dtype=f64)
+    E[cols, torch.arange(len(cols))] = 1.0
+    check("cholesky_inverse n=17000", err(X[:, cols], torch.cholesky_solve(E, L.cpu())), 1e-11)
+    del L, X
 
 
 # ---------------------------------------------------------------------------------------------

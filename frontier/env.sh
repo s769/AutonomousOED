@@ -37,14 +37,18 @@ export PYTHONNOUSERSITE=1 PYTHONUNBUFFERED=1 HDF5_USE_FILE_LOCKING=FALSE
 export PYTHONPATH=$AOED_REPO${PYTHONPATH:+:$PYTHONPATH}
 
 # --- GPU / runtime ----------------------------------------------------------------------------------------
-# allocator: the code sets PYTORCH_CUDA_ALLOC_CONF (expandable_segments) when unset; ROCm builds read
-# PYTORCH_HIP_ALLOC_CONF (UNVERIFIED whether expandable_segments is honoured on ROCm 7.1: a warning is harmless)
-export PYTORCH_HIP_ALLOC_CONF=${PYTORCH_HIP_ALLOC_CONF:-garbage_collection_threshold:0.5,expandable_segments:True}
+# allocator: the code sets PYTORCH_CUDA_ALLOC_CONF with expandable_segments when it is unset.  ROCm does not
+# support expandable segments (torch 2.10.0+rocm7.1 on MI250X: "expandable_segments not supported on this
+# platform", one warning per rank), so both variables are set here without it.
+export PYTORCH_HIP_ALLOC_CONF=${PYTORCH_HIP_ALLOC_CONF:-garbage_collection_threshold:0.5}
+export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-$PYTORCH_HIP_ALLOC_CONF}
 # MIOpen disk cache on node-local /tmp (OLCF PyTorch guide; MIOpen is not used by this code, harmless)
 export MIOPEN_USER_DB_PATH=${MIOPEN_USER_DB_PATH:-/tmp/miopen-$USER-${SLURM_JOB_ID:-0}}
 export MIOPEN_CUSTOM_CACHE_DIR=$MIOPEN_USER_DB_PATH
 mkdir -p "$MIOPEN_USER_DB_PATH" 2>/dev/null || true
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-7}
+# no core files: jobs run from the repository (home directory, small quota); a GPU fault writes several GB
+ulimit -c 0 2>/dev/null || true
 export AOED_IO_THREADS=${AOED_IO_THREADS:-16}   # preads in flight per rank on the flat K (Perlmutter: 48 at 32 cores/rank)
 export PMI_MMAP_SYNC_WAIT_TIME=${PMI_MMAP_SYNC_WAIT_TIME:-900}
 
