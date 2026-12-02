@@ -91,7 +91,8 @@ for o in OBJS:
         f = f"{args.designs_dir}/{o}_{t}.txt"
         if os.path.exists(f):
             designs[f"{o}_{t}"] = np.loadtxt(f, usecols=0, ndmin=1).astype(int).tolist()
-# baselines: uniform*.txt in the designs directory (e.g. uniform175); their order carries no
+# baselines: uniform*.txt in the designs directory (e.g. uniform175 = the ad hoc, hand-picked
+# 175-sensor set subsample_idx_175.csv, not a regular grid); their order carries no
 # meaning, so they are evaluated at their full size only
 baselines = set()
 for f in sorted(glob.glob(f"{args.designs_dir}/uniform*.txt")):

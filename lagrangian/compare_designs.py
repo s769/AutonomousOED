@@ -50,6 +50,7 @@ def pair(a, b, k):
             "dist_km": 0.5 * (d.min(axis=1).mean() + d.min(axis=0).mean())}
 
 
+# baselines: uniform*.txt (uniform175 = the ad hoc, hand-picked 175-sensor set, not a regular grid)
 baselines = {}
 for f in sorted(glob.glob(f"{args.designs_dir}/uniform*.txt")):
     name = os.path.basename(f)[:-4]

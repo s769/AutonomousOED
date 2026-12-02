@@ -28,7 +28,9 @@ All large inputs/outputs live in
   `C_L = C_E − ρg Σ_{σ≤s} a[i,j,t−σ] − ρg Σ_{τ≤t} a[j,i,s−τ] + (ρg)² Γ[i,j](min(t,s)+1)` against the
   rebuilt `C_E` to 6e-13.
 - **Noise realisations.** `eval_design.py` takes noisy pressure from the 600-sensor file, AutInv 175
-  runs and `velocity_sweep.py` from the separate 175-sensor file. The same uniform design gives
+  runs and `velocity_sweep.py` from the separate 175-sensor file. The same design, the ad hoc
+  175-sensor set (the owner's pre-existing hand-picked network `subsample_idx_175.csv`, not an OED
+  result and not a regular grid; files and cases keep the name `uniform175`), gives
   0.451 vs 0.496 (420 s) and 0.497 vs 0.507 (256 s), so noisy `qerr` differences of a few hundredths
   are within noise; compare designs on the clean error, `qvar` and `f_goal`.
 - "Velocity channel j" = parameter time series at sensor j's mesh index (AutInv augmented obs).
@@ -156,7 +158,7 @@ Metrics: `qerr` = ‖q_true − q_map‖/‖q_true‖ (one truth, one noise real
 metric), `qvar` = tr(Γ_q,post)/tr(Γ_q) (data independent), `f_goal` = goal-oriented D objective,
 `logdet` = regular D objective (joint, including velocity channels when present).
 
-### Sparse velocity under Lagrangian pressure (uniform 175 sensors, 420 s)
+### Sparse velocity under Lagrangian pressure (ad hoc 175 sensors, 420 s)
 
 | velocity channels | placement | qerr | qvar | AutInv qerr | AutInv displacement err |
 |---|---|---|---|---|---|
@@ -179,7 +181,7 @@ Goal-greedy order (positions in the 175 list): `$O/vel_set_goalA20.txt`; full da
 `$O/velocity_sweep_1e4_nt420.json`. AutInv runs: `outdir-lagrangian_sparse_velocity/` (36 nodes of
 40 GB GPUs, 6.5 min per run; previously 128 nodes).
 
-### Sparse velocity with a 256 s observation window (uniform 175 sensors, QoI window 420 s)
+### Sparse velocity with a 256 s observation window (ad hoc 175 sensors, QoI window 420 s)
 
 | velocity channels | goal-greedy qerr / qvar | D-greedy | geographic | random mean | oracle qerr |
 |---|---|---|---|---|---|
@@ -201,7 +203,7 @@ size from 10 up. Data: `$O/velocity_sweep_1e4_nt256.json`.
 
 | window | velocity at evaluation | design | logdet | f_goal | qvar | qerr noisy / clean |
 |---|---|---|---|---|---|---|
-| 420 s | – | uniform 175 | 534018 | 23918 | 0.316 | 0.451 / 0.465 |
+| 420 s | – | ad hoc 175 | 534018 | 23918 | 0.316 | 0.451 / 0.465 |
 | 420 s | – | D-opt (Lagrangian, 420 s) | 573709 | 16644 | 0.346 | 0.606 / 0.592 |
 | 420 s | – | D-opt (Eulerian, rebuilt-K design) | 573698 | 16638 | 0.346 | 0.608 / 0.594 |
 | 420 s | – | goal D (Eulerian, rebuilt-K design) | 521881 | 26867 | 0.290 | 0.578 / 0.547 |
@@ -210,15 +212,15 @@ size from 10 up. Data: `$O/velocity_sweep_1e4_nt256.json`.
 | 420 s | – | goal D (Eulerian, pre-rebuild `oed/checkpoint_goal-175.txt`) | 521275 | 26856 | 0.289 | 0.572 / 0.536 |
 | 420 s | – | goal (Lagrangian, 420 s) | 520338 | 26872 | 0.292 | 0.600 / 0.559 |
 | 420 s | – | goal (Lagrangian, 256 s design) | 522014 | 26874 | 0.293 | 0.591 / 0.563 |
-| 420 s | V10 | uniform 175 | 542779 | 28448 | 0.127 | 0.356 / 0.356 |
+| 420 s | V10 | ad hoc 175 | 542779 | 28448 | 0.127 | 0.356 / 0.356 |
 | 420 s | V10 | D-opt (Lagrangian, 420 s) | 584738 | 22838 | 0.184 | 0.443 / 0.435 |
 | 420 s | V10 | D-opt conditioned on V10 (Schur) | 585117 | 22555 | 0.195 | 0.460 / 0.456 |
-| 420 s | V20 | uniform 175 | 551532 | 33005 | 0.030 | 0.182 / 0.176 |
+| 420 s | V20 | ad hoc 175 | 551532 | 33005 | 0.030 | 0.182 / 0.176 |
 | 420 s | V20 | goal (Lagrangian, 420 s; pressure-only selection) | 535348 | 34314 | 0.029 | 0.171 / 0.165 |
 | 420 s | V20 | D-opt (Eulerian, rebuilt-K design) | 595222 | 28459 | 0.077 | 0.354 / 0.345 |
 | 420 s | V20 | goal D (Eulerian, rebuilt-K design) | 536878 | 34328 | 0.028 | 0.175 / 0.171 |
 | 420 s | V20 | goal A (Eulerian, rebuilt-K design) | 540170 | 34121 | 0.027 | 0.189 / 0.181 |
-| 256 s | – | uniform 175 | 310923 | 15948 | 0.537 | 0.497 / 0.483 |
+| 256 s | – | ad hoc 175 | 310923 | 15948 | 0.537 | 0.497 / 0.483 |
 | 256 s | – | D-opt (Lagrangian, 256 s) | 333805 | 10571 | 0.536 | 0.628 / 0.626 |
 | 256 s | – | goal (Lagrangian, 256 s obs / 420 s QoI) | 302784 | 17975 | 0.513 | 0.549 / 0.536 |
 | 256 s | – | D-opt (Eulerian, rebuilt-K design) | 333554 | 10733 | 0.535 | 0.609 / 0.609 |
@@ -226,12 +228,12 @@ size from 10 up. Data: `$O/velocity_sweep_1e4_nt256.json`.
 | 256 s | – | goal A (Eulerian, rebuilt-K design) | 305128 | 17732 | 0.488 | 0.502 / 0.475 |
 | 256 s | – | goal D (Eulerian, pre-rebuild design) | 302423 | 17929 | 0.509 | 0.574 / 0.555 |
 | 256 s | – | goal A-opt (Lagrangian, 256 s obs / 420 s QoI) | 312030 | 16408 | 0.458 | 0.643 / 0.620 |
-| 256 s | V10 | uniform 175 | 316004 | 18741 | 0.379 | 0.441 / 0.420 |
+| 256 s | V10 | ad hoc 175 | 316004 | 18741 | 0.379 | 0.441 / 0.420 |
 | 256 s | V10 | goal (pressure-only selection) | 307086 | 20288 | 0.364 | 0.381 / 0.354 |
 | 256 s | V10 | goal conditioned on V10 (Schur) | 308073 | 20351 | 0.361 | 0.377 / 0.346 |
 | 256 s | V10 | D-opt (pressure-only selection) | 340642 | 14672 | 0.396 | 0.499 / 0.492 |
 | 256 s | V10 | D-opt conditioned on V10 (Schur) | 340748 | 14605 | 0.397 | 0.502 / 0.493 |
-| 256 s | V20 | uniform 175 | 321164 | 21636 | 0.271 | 0.337 / 0.336 |
+| 256 s | V20 | ad hoc 175 | 321164 | 21636 | 0.271 | 0.337 / 0.336 |
 | 256 s | V20 | goal (pressure-only selection) | 311466 | 22623 | 0.263 | 0.279 / 0.277 |
 | 256 s | V20 | goal conditioned on V20 (Schur) | 313221 | 22685 | 0.262 | 0.284 / 0.290 |
 | 256 s | V20 | D-opt (pressure-only selection) | 347053 | 18358 | 0.286 | 0.455 / 0.459 |
@@ -248,14 +250,14 @@ vs 17975; goal 420 s 26867 vs 26872; Schur identity for the V10-conditioned D-op
 
 Observations: (i) each objective is improved by its own design (logdet +7 %, f_goal +12 % at both 256 s and 420 s),
 and D-optimal designs are poor for the QoI; (ii) the realised QoI error of this single rupture
-scenario does not track `f_goal` for pressure-only designs — the uniform grid happens to do well —
+scenario does not track `f_goal` for pressure-only designs — the ad hoc 175 set happens to do well —
 so compare designs on `qvar` / `f_goal` or over several scenarios; (iii) once velocity channels are
 present the goal D-optimal design has the best `f_goal` and the lowest realised QoI error at both
-windows (0.28 vs 0.34 uniform at 256 s + V20; 0.171 vs 0.182 at 420 s + V20). (iv) The goal design selected with 256 s of data is as good at 420 s
+windows (0.28 vs 0.34 ad hoc 175 at 256 s + V20; 0.171 vs 0.182 at 420 s + V20). (iv) The goal design selected with 256 s of data is as good at 420 s
 (`f_goal` 26874) as the design selected at 420 s (26872), so the cheaper short-window selection
 loses nothing here. (v) Conditioning the pressure selection on the velocity channels (Schur) changes
 each objective by < 1 % relative to pressure-only selection. (vi) Goal A-optimal gives the lowest
-`qvar` (0.458 vs 0.513 goal-D, 0.537 uniform at 256 s) but not the lowest realised error.
+`qvar` (0.458 vs 0.513 goal-D, 0.537 ad hoc 175 at 256 s) but not the lowest realised error.
 
 Cost notes: goal selection at 420 s needs 80 GB GPUs beyond ~130 sensors (GPU peak 46 GB at 131,
 67 GB at 175); the last 45 sensors took 91 min on 8 `hbm80g` nodes (the first 130: 43 min on 16
@@ -272,7 +274,7 @@ goal A-optimal design has the lowest clean error of the pressure-only designs on
 
 | design | logdet | f_goal | qvar | qerr noisy / clean | earlier AutInv run (clean) |
 |---|---|---|---|---|---|
-| uniform 175 | 534115 | 24149 | 0.023 | 0.2217 / 0.2157 | 0.2217415 / 0.2157049 (`outdir-Fm_true_175_sensors{_noisy,}`) |
+| ad hoc 175 | 534115 | 24149 | 0.023 | 0.2217 / 0.2157 | 0.2217415 / 0.2157049 (`outdir-Fm_true_175_sensors{_noisy,}`) |
 | D-opt, rebuilt K | 573381 | 16757 | 0.092 | 0.337 / 0.319 | |
 | D-opt, pre-rebuild | 573304 | 16759 | 0.092 | 0.336 / 0.3189 | 0.3188688 (`outdir-Fm_true_oed`) |
 | goal D, rebuilt K | 521763 | 27104 | 0.018 | 0.199 / 0.195 | |
@@ -281,7 +283,7 @@ goal A-optimal design has the lowest clean error of the pressure-only designs on
 
 The Eulerian evaluator reproduces three earlier AutInv runs to the printed digits (noisy numbers for
 the OED designs differ because those runs used their own noisy data files). Under Eulerian pressure
-the goal designs do beat the uniform grid on the realised QoI error (0.195 vs 0.216 clean), unlike
+the goal designs do beat the ad hoc 175 set on the realised QoI error (0.195 vs 0.216 clean), unlike
 under Lagrangian pressure without velocity. Other cross-checks from the earlier logs (scale 1e4):
 Lagrangian 175 0.4963795 / 0.4651847 and Lagrangian 175 + 175 velocity 0.1608888 / 0.1575279 are
 reproduced by `velocity_sweep.py`; the 600-sensor runs (Eulerian 0.1857762 / 0.1818549, Lagrangian

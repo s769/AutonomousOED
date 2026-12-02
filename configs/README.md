@@ -54,5 +54,7 @@ File names read `<A|D>_<goal|std>_<eul|lag>_nt<420|256>_<noV|VP>.yaml`; the desi
 `<paths.out>/designs/<objective>_<tag>.txt`. `lagrangian/compare_designs.py` compares the resulting sensor
 sets and `lagrangian/cross_eval_gpu.py` evaluates every design under every observation setup and objective
 (one process per GPU; `--shard designs` deals single designs to the GPUs, then `--merge`). Files named
-`uniform*.txt` in the designs directory are evaluated as baselines at their full size. `lagrangian/make_report.py`
+`uniform*.txt` in the designs directory are evaluated as baselines at their full size (`uniform175.txt` is
+the ad hoc 175-sensor set: the owner's pre-existing hand-picked network `subsample_idx_175.csv`, not an
+OED result and not a regular grid). `lagrangian/make_report.py`
 turns the comparison into an HTML page.
