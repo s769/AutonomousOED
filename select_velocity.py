@@ -108,6 +108,15 @@ def diag_cumsum(x):
     return z.view(*batch, r * (w + 1))[..., : r * w].view(*batch, r, w)[..., :c]
 
 
+def _xty(X, Y):
+    """X^T Y over the second-to-last axis (batched).  A contraction of length 1 is done as a broadcast
+    product: recent torch routes a batched outer product to a Triton kernel that it compiles at run time
+    (fails without a matching host compiler on the compute nodes)."""
+    if X.shape[-2] == 1:
+        return X.transpose(-1, -2) * Y
+    return X.transpose(-1, -2) @ Y
+
+
 class TimeWeight:
     """Temporal weight W (nt x nt, parameter steps tau < nt) of a parameter-space A objective.
 
@@ -144,20 +153,20 @@ class TimeWeight:
     def pair(self, X, Y):
         """sum_m T(X_m) W T(Y_m)^T for lag vectors X (..., m, nt), Y (..., m, nt) (batch broadcast): (..., nt, nt)."""
         if self.kind == "identity":
-            return diag_cumsum(X.transpose(-1, -2) @ Y)
+            return diag_cumsum(_xty(X, Y))
         cX, cY = X.cumsum(-1), Y.cumsum(-1)
-        O = cX.transpose(-1, -2) @ cY
+        O = _xty(cX, cY)
         if self.kind == "ones":
             return O
         EX, EY = cX.cumsum(-1) - cX, cY.cumsum(-1) - cY
-        out = self.np * O - cX.transpose(-1, -2) @ EY - EX.transpose(-1, -2) @ cY
+        out = self.np * O - _xty(cX, EY) - _xty(EX, cY)
         out[..., 1:, 1:] += diag_cumsum(O)[..., :-1, :-1]
         return out
 
     def sym_pair(self, X, Y):
         """pair(X, Y) + pair(Y, X); the identity weight keeps the original single diag_cumsum."""
         if self.kind == "identity":
-            return diag_cumsum(X.transpose(-1, -2) @ Y + Y.transpose(-1, -2) @ X)
+            return diag_cumsum(_xty(X, Y) + _xty(Y, X))
         return self.pair(X, Y) + self.pair(Y, X)
 
     def tw(self, y):
