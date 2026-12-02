@@ -142,7 +142,7 @@ WCOLS = (["pressure", "T", "mode", "network", "n_sensors", "vel_noise_ratio"] + 
          + ["ref_name", "ref_qerr_noisy", "ref_qerr_clean", "ref_m_int_noisy", "ref_m_int_clean", "ref_qvar"])
 
 
-def k_rows(res, perr, inv, cont):
+def k_rows(res, perr, inv, cont, vn=None):
     rows = []
     for name, r in res.items():
         m = r["meta"]
@@ -155,7 +155,13 @@ def k_rows(res, perr, inv, cont):
                    **{c: rec.get(c) for c in VALS}, **perr.get((name, kc), {})}
             if k == 175:
                 ref = inv.get(f"{m['objective']}_{m['tag']}")
-                if ref and not pv:  # results.csv velocity cases are the legacy alpha = 1 runs
+                if pv:  # results.csv velocity cases are the legacy alpha = 1 runs: vel_noise/ at alpha = 0.0154
+                    short = {"aqoi": "aqoi-vnr1", "aoptimal": "aopt-vnr1"}.get(m["objective"])
+                    ref = (vn or {}).get(f"{short}_{m['tag']}") if short else None
+                    row["ref_name"] = f"vel_noise a0.0154 {short}_{m['tag']}" if ref else ""
+                else:
+                    row["ref_name"] = m["objective"] + "_" + m["tag"] if ref else ""
+                if ref:
                     row["ref_qerr_noisy"], row["ref_qerr_clean"] = f(ref["qoi_rel_err_noisy"]), f(ref["qoi_rel_err_clean"])
                     row["ref_m_int_noisy"], row["ref_m_int_clean"] = f(ref["m_int_rel_err_noisy"]), f(ref["m_int_rel_err_clean"])
             rows.append(row)
@@ -170,7 +176,7 @@ def k_rows(res, perr, inv, cont):
 
 
 KCOLS = ["tag", "objective", "k", "source", "vel_noise_ratio"] + VALS + MINT + [
-    "ref_qerr_noisy", "ref_qerr_clean", "ref_m_int_noisy", "ref_m_int_clean"]
+    "ref_name", "ref_qerr_noisy", "ref_qerr_clean", "ref_m_int_noisy", "ref_m_int_clean"]
 
 
 def read_continuation(dirpath, perr):
@@ -334,8 +340,8 @@ def summary_tables(W, K, R, P, L):
                 s += f"\n### {tag}: {val}\n\n" + table(t, cols) + "\n"
     v = [r for r in K if r.get("ref_qerr_noisy") is not None]
     if v:
-        s += "\n### Validation at k = 175 (results.csv, pressure only)\n\n" + table(
-            v, ["tag", "objective", "qerr_noisy", "ref_qerr_noisy", "qerr_clean", "ref_qerr_clean", "m_int_noisy",
+        s += "\n### Validation at k = 175 (results.csv; velocity: vel_noise/inversions.csv at alpha = 0.0154)\n\n" + table(
+            v, ["tag", "objective", "ref_name", "qerr_noisy", "ref_qerr_noisy", "qerr_clean", "ref_qerr_clean", "m_int_noisy",
                 "ref_m_int_noisy", "m_int_clean", "ref_m_int_clean"])
     s += "\n## 3. Random 175-sensor designs\n"
     for tag in sorted({r["tag"] for r in R}):
@@ -373,6 +379,81 @@ def summary_tables(W, K, R, P, L):
     return s
 
 
+def validation_lines(W, K, cont):
+    out = []
+    for name, rows in (("window (T = 256 / 420)", W), ("error vs k (k = 175)", K)):
+        q = [abs(f(r[c]) - f(r["ref_" + c])) for r in rows if r.get("ref_qerr_noisy") is not None
+             for c in ("qerr_noisy", "qerr_clean") if f(r.get(c)) is not None]
+        m = [abs(f(r[c]) / f(r["ref_" + c]) - 1) for r in rows if r.get("ref_m_int_noisy") is not None
+             for c in ("m_int_noisy", "m_int_clean") if f(r.get(c)) is not None]
+        v = [abs(f(r["qvar"]) - f(r["ref_qvar"])) for r in rows if f(r.get("ref_qvar")) is not None]
+        refs = sorted({r.get("ref_name") for r in rows if r.get("ref_name")})
+        out.append(f"* {name}: {len(refs)} reference cases; QoI error max abs. diff "
+                   f"{max(q) if q else float('nan'):.1e} (references carry 7 digits), m_int max rel. diff "
+                   f"{max(m) if m else float('nan'):.1e} ({len(m)} values), qvar vs uq_results.csv max abs. diff "
+                   f"{max(v) if v else float('nan'):.1e} ({len(v)} values).")
+    for tag, obj, steps, pe, check in cont:
+        if check is not None:
+            d = np.loadtxt(f"{O}/designs/{obj}_{tag}.txt", ndmin=2)[: len(check), 0].astype(int).tolist()
+            out.append(f"* continuation {obj}_{tag}: from-scratch greedy (fp64) first {len(check)} picks "
+                       f"{'identical to' if d == check else 'DIFFER from'} the design file.")
+    return out
+
+
+def findings(W, K, R, P, L):
+    """Number-only statements derived from the tables (no interpretation)."""
+    out = []
+
+    def w(p, m, n, T, c):
+        for r in W:
+            if r["pressure"] == p and r["mode"] == m and r["network"] == n and r["T"] == T:
+                return f(r.get(c))
+
+    for p in ("eul", "lag"):
+        for m in ("P", "PV"):
+            a = [w(p, m, "adhoc175", T, "qvar") for T in (30, 120, 256, 420)]
+            b = [w(p, m, "aqoi420", T, "qvar") for T in (30, 120, 256, 420)]
+            if None not in a + b:
+                out.append(f"* window, {p} {m}: qvar at T = 30 / 120 / 256 / 420 s: ad hoc 175 "
+                           + " / ".join(f"{x:.4g}" for x in a) + "; aqoi (420 s) " + " / ".join(f"{x:.4g}" for x in b) + ".")
+            fc = [w(p, m, "aqoi420", T, "qvar_fc") for T in (60, 120, 256, 360)]
+            if None not in fc:
+                out.append(f"  forecast part (u >= T) qvar of aqoi (420 s) at T = 60 / 120 / 256 / 360 s: "
+                           + " / ".join(f"{x:.4g}" for x in fc) + ".")
+    for tag in sorted({r["tag"] for r in K}):
+        for o in ("aqoi", "doptimal"):
+            rows = [r for r in K if r["tag"] == tag and r["objective"] == o and r["source"] == "design"]
+            q175 = [f(r["qvar"]) for r in rows if r["k"] == 175]
+            if not q175:
+                continue
+            q175 = q175[0]
+            k11 = min(r["k"] for r in rows if f(r["qvar"]) <= 1.1 * q175)
+            k15 = min(r["k"] for r in rows if f(r["qvar"]) <= 1.5 * q175)
+            cont = {r["k"]: f(r["qvar"]) for r in K if r["tag"] == tag and r["objective"] == o and r["source"] != "design"}
+            extra = f"; k = 300: {cont[300]:.4g}" if 300 in cont else ""
+            out.append(f"* error vs k, {tag} {o}: qvar(175) = {q175:.4g}; within 10 % of it from k = {k11}, within 50 % "
+                       f"from k = {k15}{extra}.")
+    for r in P:
+        out.append(f"* random, {r['tag']} {r['design']}: qvar {fmtc(r.get('qvar'))} (beats {fmtc(r.get('qvar_pct'))} % of "
+                   f"{r.get('qvar_n')} random, z {fmtc(r.get('qvar_z'))}); D {fmtc(r.get('doptimal'))} ({fmtc(r.get('doptimal_pct'))} %); "
+                   f"QoI error noisy {fmtc(r.get('qerr_noisy'))} ({fmtc(r.get('qerr_noisy_pct'))} %, z {fmtc(r.get('qerr_noisy_z'))}); "
+                   f"m_int noisy {fmtc(r.get('m_int_noisy'))} ({fmtc(r.get('m_int_noisy_pct'))} % of {r.get('m_int_noisy_n')}).")
+    return out
+
+
+def write_summary(D, W, K, R, P, L, cont):
+    s = "# Sweep studies: summary (generated by sweep_collect.py)\n\n"
+    s += ("Prior scale 1e4; 1 % noise; velocity channels at noise ratio alpha = 0.0154. `qvar` = remaining fraction "
+          "of the prior QoI variance (expected; smaller is better). Realised errors (QoI relative error, time-integrated "
+          "parameter error `m_int`) come from ONE true event and ONE noise realisation: single samples. Definitions, "
+          "files, seeds and what was scaled down: README.md; every table: summary_tables.md.\n\n")
+    s += "## Validation\n\n" + "\n".join(validation_lines(W, K, cont)) + "\n\n"
+    s += "## Key numbers\n\n" + "\n".join(findings(W, K, R, P, L)) + "\n\n"
+    s += "## Counts\n\n" + f"window rows {len(W)}, error-vs-k rows {len(K)}, random designs {len(R)}, loss rows {len(L)}.\n\n"
+    s += summary_tables(W, K, R, P, L).split("\n", 2)[2]
+    open(f"{D}/summary.md", "w").write(s)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dir", default=O + "/sweeps")
@@ -383,7 +464,7 @@ def main():
     res = {st: read_jsonl(glob.glob(f"{D}/runs/{st}/results_g*.jsonl")) for st in ("window", "k", "random", "loss")}
     cont = read_continuation(D, perr)
     W = window_rows(res["window"], perr, inv, uq, vn)
-    K = k_rows(res["k"], perr, inv, cont)
+    K = k_rows(res["k"], perr, inv, cont, vn)
     R = random_rows(res["random"], perr)
     L = loss_rows(res["loss"])
     write_csv(f"{D}/window_sweep.csv", W, WCOLS)
@@ -400,6 +481,7 @@ def main():
                          "m_int": "time-integrated parameter error (cumulative trapezoid, l2 over steps x nodes)"}},
               open(f"{D}/sweeps_plot.json", "w"), default=float)
     open(f"{D}/summary_tables.md", "w").write(summary_tables(W, K, R, P, L))
+    write_summary(D, W, K, R, P, L, cont)
     counts = {k: len(v) for k, v in res.items()}
     print("rows:", {"window": len(W), "error_vs_k": len(K), "random": len(R), "loss": len(L), "placement": len(P)},
           "designs:", counts, "param errors:", len(perr) // 2)
