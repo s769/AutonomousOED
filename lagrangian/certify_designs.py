@@ -71,7 +71,12 @@ def main():
     ap.add_argument("--as", dest="as_", default=None, metavar="OBJECTIVE_TAG",
                     help="evaluate the sensor lists of the --design files under this objective and setup "
                          "(U(S) is a valid bound for any set S); output name <as>__<design>")
+    ap.add_argument("--vel-noise-ratio", type=float, default=1.0,
+                    help="velocity / pressure noise variance ratio alpha for the _VP setups (noise blockdiag(I, alpha I), "
+                         "as select_velocity.py --vel_noise_ratio); default 1")
     args = ap.parse_args()
+    if not args.vel_noise_ratio > 0:
+        ap.error("--vel-noise-ratio must be positive")
 
     from mpi4py import MPI
     comm = MPI.COMM_WORLD
@@ -96,6 +101,9 @@ def main():
         obj, tag = split_name(dname if args.as_ is None else args.as_)
         out_json = f"{args.out_dir}/{name}.json"
         if os.path.exists(out_json) and not args.redo:
+            prev = json.load(open(out_json)).get("vel_noise_ratio")
+            if prev is not None and float(prev) != args.vel_noise_ratio:
+                raise SystemExit(f"{out_json} was computed with vel_noise_ratio {prev}: use another --out-dir")
             log(f"{name}: done already")
             continue
         S = np.loadtxt(f"{args.designs_dir}/{dname}.txt", usecols=0, ndmin=1).astype(int).tolist()[:k_budget]
@@ -120,7 +128,7 @@ def main():
         if paired:
             vel = dict(a=sv._load_npz(FILES + "/a_tensor_600_sensors.npz", "a_tensor"),
                        gamma=sv._load_npz(OUT + "/gamma_red_600_sensors.npz", "gamma"), lagrangian=lag,
-                       rho_g=sv.RHO_G, noise_ratio=1.0)
+                       rho_g=sv.RHO_G, noise_ratio=args.vel_noise_ratio)
             if goal:
                 vel["aq"] = sv._load_npz(OUT + "/aq_tensor_600_sensors.npz", "aq_tensor")
             if stda:
@@ -225,6 +233,7 @@ def main():
             fw = min([r["FW_unsel"] for r in rows] + [r["FW_full"] for r in rows if r["FW_full"] is not None])
             summ = dict(design=name, objective=obj, tag=tag, r_sq=s, budget=k_budget, size=top,
                         precision=args.precision, ranks=size, f_final=fin,
+                        vel_noise_ratio=(args.vel_noise_ratio if paired else None),
                         U_marg_best=u_marg, U_marg_best_size=min(rows, key=lambda r: r["U_marg"])["size"],
                         ratio_marg=fin / u_marg, FW_best=fw, ratio_FW=fin / fw,
                         marg_bound_rigorous=(obj == "doptimal"),
