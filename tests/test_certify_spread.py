@@ -79,3 +79,13 @@ def test_rejects_t_inconsistent_with_budget(cases):
     fA, fD, G = spread(sy, 0.25)
     with pytest.raises(SystemExit):
         cs.spread_bounds(G, fA, fD, 0.25, K_BUDGET + 1)
+
+
+def test_certificate_tags_refuse_noise_ratio_designs():
+    """The certificate scripts build the paired velocity problem with noise_ratio = 1.0.  A design selected
+    with alpha != 1 is named ..._VP_vnr<alpha> by oed_run.py; its tag must be refused rather than certified
+    silently under alpha = 1."""
+    assert cs.files("lag_nt256_VP")[4] is True and cs.files("eul_nt420")[4] is False
+    for tag in ("lag_nt420_VP_vnr0.0154", "eul_nt256_VP_vnr2"):
+        with pytest.raises(ValueError):
+            cs.files(tag)
