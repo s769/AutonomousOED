@@ -147,6 +147,33 @@ with rank-one observations, prior `beta^2 I`) are of order `1 / (x (1 + x))` wit
 when `x >~ 1e3` this route is vacuous (and dominated by B1: any valid `gamma` must satisfy
 `gamma <= min_i Delta_i / grad_i`-type ratios that B1 uses directly), so it is not pursued further.
 
+## 4b. Can the relaxation improve a certificate at all?
+
+The relaxation bound can never go below `max_{P_k} f`.  Any feasible fractional point gives a lower bound
+on that maximum, so if `f(w) >` (best rigorous bound already known) for some `w in P_k`, no Frank-Wolfe /
+ascent effort can improve the certificate of that (objective, setup), and the question is settled without
+solving the relaxation.  Cheap feasible points: equal weights `w = (k/m) 1_T` on a support `T`, `|T| = m >= k`.
+Scaling every sensor's noise precision by `t = k/m` is the same as scaling the prior by `t`, so
+
+    D, goal D:            f(t 1_T) = f_{t s}(T)
+    goal A, standard A:   f(t 1_T) = t f_{t s}(T)
+
+(the objective of `T` evaluated by the ordinary code at `r_sq = t s`; `lagrangian/certify_relax_lower.py`,
+test `test_equal_weight_point_is_rescaled_objective`).  Conversely `max_{P_k} f <= f(V)` (monotone in
+`w`), so the relaxation can improve on the saturation bound `f(V)` by at most `f(V) - max_m f(t 1_{T_m})`.
+
+## 4c. Further bounds
+
+* **U(S) off the greedy path (D).**  Section 3 holds for every `S`, including prefixes of other designs,
+  arbitrary sets and sets larger than `k`; `lagrangian/certify_udescent.py` searches for small `U(S)` by
+  local moves (add / drop one sensor).
+* **Saturation.**  `OPT_k <= f(V)` for every monotone objective (`V` = all candidates).
+* **Curvature (a priori, D).**  Total curvature `c = 1 - min_i [f(V) - f(V \ i)] / f({i})`; greedy satisfies
+  `f(S_greedy) >= (1 - e^{-c}) / c * OPT_k` (Conforti & Cornuejols 1984).  For D,
+  `f(V) - f(V \ i) = -log det (K_V^{-1})_ii` (Schur complement), so `c` needs only the diagonal sensor
+  blocks of `K_V^{-1}` and `f({i}) = log det K_ii`.  It is an a priori guarantee, usually weaker than the
+  a posteriori `U(S)`.
+
 ## 5. What is not proven
 
 * Floating point: all production numbers are fp32-factor computations; no interval arithmetic.
@@ -168,3 +195,5 @@ when `x >~ 1e3` this route is vacuous (and dominated by B1: any valid `gamma` mu
   non-submodular functions with applications, ICML 2017.
 * F. Pukelsheim, *Optimal Design of Experiments*, Wiley 1993 (SIAM Classics 2006), Ch. 3.
 * M. Jaggi, Revisiting Frank-Wolfe, ICML 2013 (duality-gap certificate).
+* M. Conforti, G. Cornuejols, Submodular set functions, matroids and the greedy algorithm: tight
+  worst-case bounds, Discrete Appl. Math. 7 (1984).

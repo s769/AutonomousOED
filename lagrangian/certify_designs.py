@@ -66,6 +66,11 @@ def main():
     ap.add_argument("--max-size", type=int, default=None, help="stop after this prefix size (tests)")
     ap.add_argument("--precision", choices=("single", "double"), default="single")
     ap.add_argument("--redo", action="store_true")
+    ap.add_argument("--checkpoints", type=int, nargs="*", default=None,
+                    help="explicit prefix sizes (instead of --stride)")
+    ap.add_argument("--as", dest="as_", default=None, metavar="OBJECTIVE_TAG",
+                    help="evaluate the sensor lists of the --design files under this objective and setup "
+                         "(U(S) is a valid bound for any set S); output name <as>__<design>")
     args = ap.parse_args()
 
     from mpi4py import MPI
@@ -86,13 +91,14 @@ def main():
             print(f"[{time.time() - t00:8.1f}s]", *a, flush=True)
 
     gq = None
-    for name in args.design:
-        obj, tag = split_name(name)
+    for dname in args.design:
+        name = dname if args.as_ is None else f"{args.as_}__{dname}"
+        obj, tag = split_name(dname if args.as_ is None else args.as_)
         out_json = f"{args.out_dir}/{name}.json"
         if os.path.exists(out_json) and not args.redo:
             log(f"{name}: done already")
             continue
-        S = np.loadtxt(f"{args.designs_dir}/{name}.txt", usecols=0, ndmin=1).astype(int).tolist()[:k_budget]
+        S = np.loadtxt(f"{args.designs_dir}/{dname}.txt", usecols=0, ndmin=1).astype(int).tolist()[:k_budget]
         kf, bf, mf, lag, paired = files(tag)
         goal, stda = obj in ("qoi", "aqoi"), obj == "aoptimal"
         prob = None
@@ -126,7 +132,8 @@ def main():
         state = sv.GreedyState(prob, obj, "paired" if paired else "none", dtype, capacity=max(top, 1),
                                kt_host=stda and paired)
         prob.Gq = None
-        cps = sorted(set(range(0, top + 1, args.stride)) | {top})
+        cps = sorted(set(range(0, top + 1, args.stride)) | {top}) if args.checkpoints is None \
+            else sorted({c for c in args.checkpoints if 0 <= c <= top})
         log(f"{name}: obj={obj} tag={tag} n={n} nt={nt} |S|={len(S)} checkpoints={len(cps)} ranks={size}")
         G = np.full((len(cps), n), np.nan)   # marginal gains
         D = np.full((len(cps), n), np.nan)   # relaxation gradients (unselected)
@@ -204,7 +211,7 @@ def main():
                 rows.append(row)
                 log(f"{name} |S|={cp}: f={f_S:.8e} U_marg={row['U_marg']:.8e} FW_unsel={row['FW_unsel']:.6e}"
                     f" FW_full={row['FW_full']} fail={row['n_fail']} neg={neg} replay={t_rep:.0f}s scan={t_scan:.0f}s")
-                if cp != top:  # scratch writes are slow: write the files once, at the end
+                if cp != cps[-1]:  # scratch writes are slow: write the files once, at the end
                     continue
                 np.savez(f"{args.out_dir}/{name}.npz", sizes=np.array(cps), S=np.array(S), f=fvals, gains=G,
                          grads=D, grads_sel=DS, nfail=nfail)
