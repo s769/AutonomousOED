@@ -101,7 +101,7 @@ def main():
                 r = steps[-1] if group == "B0" else steps[kp - 1]
                 c = cur[-1] if group == "B0" else cur[kp - 1]
                 key = f"{js['setup']}/{group}/{br['name']}/{kp}"
-                e = errs.get(key, {})
+                e = errs.get(key) or errs.get(f"{js['setup']}/{group}/forced/{kp}", {})
                 rows.append({"config": f"{setup}/{group}/{br['name']}/k{kp}", "setup": setup, "group": group,
                              "branch": br["name"], "pressure_set": pset, "velocity_set": vset, "n_p": c["n_p"],
                              "n_v": c["n_v"], "objective_used": obj, "D_logdetK": r["doptimal"], "f_aqoi": r.get("aqoi"),

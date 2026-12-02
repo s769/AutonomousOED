@@ -86,6 +86,9 @@ def specs(tag, with_a600=False, b600_budget=300):
                                 for o in ("doptimal", "aqoi")]
                    + [{"name": "geo", "forced": geo[:b600_budget]},
                       {"name": "rand0", "forced": rand_order(np.array(full), 0)[:b600_budget]}]})
+    # endpoint: velocity and pressure at all 600 (= the all600_<tag>_VP case)
+    groups.append({"name": "B_full600_all", "base": "full600", "velocity_conditioned": "all", "columns": full,
+                   "forced": [], "prefixes": [N], "branches": [{"name": "allP", "forced": full}]})
     if with_a600:
         groups.append({"name": "A_full600", "base": "full600", "columns": full + [N + j for j in full], "forced": full,
                        "prefixes": pre600,

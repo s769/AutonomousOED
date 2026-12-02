@@ -170,7 +170,7 @@ def main():
                        "nt": nt, "pressure": pressure, "base": grp.get("base"),
                        "velocity_conditioned": bool(vcond), "val0": getattr(ops, "val0", None), "steps": frec + recs, "prefixes": pre,
                        "check_q_from_y": chk, "max_diag_mismatch": st.max_diag_mismatch,
-                       "seconds": time.time() - t0, "solve_seconds": time.time() - t1, "files": ops.files}
+                       "seconds": time.time() - t0, "solve_seconds": time.time() - t1, "files": getattr(ops, "files", None) or base_ops.files}
                 extra = {}
                 if hasattr(ops, "y_velocity"):  # velocity rows eliminated analytically: their solution too
                     for kp, y in ys.items():
@@ -191,4 +191,16 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except BaseException:  # one failing rank must not leave the others waiting in a collective
+        import traceback
+
+        traceback.print_exc()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        if "--no_mpi" not in sys.argv:
+            from mpi4py import MPI
+
+            MPI.COMM_WORLD.Abort(1)
+        raise

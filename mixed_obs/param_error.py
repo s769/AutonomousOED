@@ -60,7 +60,7 @@ def tree_file(i, nm):
 
 def load_configs(paths, only_prefixes=None):
     """Every prefix of every branch file -> dict(name, lag, nt, P channels, V channels, y)."""
-    cfgs = []
+    cfgs, seen = [], set()
     for p in paths:
         js = json.load(open(p))
         z = np.load(p[:-5] + ".npz")
@@ -77,7 +77,13 @@ def load_configs(paths, only_prefixes=None):
                 ex = z[f"extra_channels_{kp}"]
                 y = np.concatenate([y, z[f"y_extra_{kp}"].reshape(len(ex), nt, -1)])
                 ch = np.concatenate([ch, ex])
-            cfgs.append(dict(name=f"{js['setup']}/{js['group']}/{js['branch']['name']}/{kp}", setup=js["setup"],
+            name = f"{js['setup']}/{js['group']}/{js['branch']['name']}/{kp}"
+            if rel == 0 and int(js["n_forced"]) > 0:  # the group's forced prefix: same for every branch
+                name = f"{js['setup']}/{js['group']}/forced/{kp}"
+                if name in seen:
+                    continue
+            seen.add(name)
+            cfgs.append(dict(name=name, setup=js["setup"],
                              lag=js["pressure"] == "lag", nt=nt, channels=ch, y=y))
     return cfgs
 
@@ -243,4 +249,15 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except BaseException:
+        import traceback
+
+        traceback.print_exc()
+        sys.stdout.flush()
+        if "--no_mpi" not in sys.argv:
+            from mpi4py import MPI
+
+            MPI.COMM_WORLD.Abort(1)
+        raise
