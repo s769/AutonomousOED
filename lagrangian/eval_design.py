@@ -23,7 +23,6 @@ QoI window is always the full 420 s; B keeps all QoI columns.
 Matches AutInv compute_map_mp (q_map = s B^T K^{-1} d) -- validated on the 175 set.
 """
 import argparse, functools, json, time
-import multiprocessing as mp
 import numpy as np
 import h5py
 import scipy.linalg as sla
@@ -102,21 +101,9 @@ if len(Vset):
 
 
 def read_row(i, cols):
-    """Row strip of sensor i restricted to the design columns, shape (nt, len(cols)*nt).
-    Workers return only these columns: returning the full 600-sensor strip (850 MB at nt = 420) sent
-    3.4x the data through the pool pipe and, for the 2-D file, read 3.4x the chunks from Lustre.
-    On a GPU node (32 cores, 224 GiB cgroup cap that also counts page cache) the old full-strip
-    read of the 2-D file took ~700 s per 175-sensor design; this one takes ~120 s."""
-    if args.eulerian:  # chunked (NT, NT): read only the design's column blocks (~len(cols)/NS of the strip)
-        out = np.empty((nt, len(cols) * nt))
-        with h5py.File(args.k_2d, "r") as h:
-            d = h["K_matrix"]
-            for a, j in enumerate(cols):
-                out[:, a * nt:(a + 1) * nt] = d[i * NT:i * NT + nt, j * NT:j * NT + nt]
-        return out
-    with h5py.File(args.k_flat, "r") as h:  # flat: rows are contiguous, read the whole strip
-        blk = h["mat"][(i * NT) * N:(i * NT + nt) * N]
-    return np.ascontiguousarray(blk.reshape(nt, NS, NT)[:, cols, :nt]).reshape(nt, len(cols) * nt)
+    """Row strip of sensor i restricted to the design columns, shape (nt, len(cols)*nt)
+    (lagr_common.read_k_strip; see there for why workers return only these columns)."""
+    return lc.read_k_strip(i, cols, nt, args.k_2d if args.eulerian else args.k_flat, args.eulerian, NT, NS)
 
 
 def evaluate(name, S):
@@ -133,11 +120,8 @@ def evaluate(name, S):
     n = (k + kv) * nt
     K = np.empty((n, n), order="F")
     log(f"{name}: reading {k} K row strips ({args.workers} workers)")
-    with mp.get_context("fork").Pool(args.workers) as pool:
-        for a, blk in enumerate(pool.imap(functools.partial(read_row, cols=S), S.tolist(), chunksize=1)):
-            K[a * nt:(a + 1) * nt, :k * nt] = blk
-            if (a + 1) % 25 == 0 or a + 1 == k:
-                log(f"{name}: K rows {a + 1}/{k}")
+    lc.pool_k_rows(K, S, nt, args.workers, functools.partial(read_row, cols=S),
+                   log=lambda a: log(f"{name}: K rows {a}/{k}"))
     B = np.empty((n, nq))
     with h5py.File(lc.FILES + "/GFqs_prior_4_2d.h5", "r") as h:
         Bd = h["B"]
@@ -155,13 +139,7 @@ def evaluate(name, S):
         B[k * nt:] = lc.qv_block_matrix(aq, vids, nt_obs=nt)
         rows_v = (vids[:, None] * NT + np.arange(nt)[None, :]).reshape(-1)
         d = {key: np.concatenate([d[key], dv_all[key][rows_v]]) for key in d}
-        if args.vel_noise_ratio != 1.0:  # whiten the velocity rows: noise blockdiag(I, alpha I) -> I
-            w = args.vel_noise_ratio ** -0.5
-            K[k * nt:, :] *= w
-            K[:, k * nt:] *= w
-            B[k * nt:] *= w
-            for key in d:
-                d[key][k * nt:] *= w
+        lc.whiten_velocity_rows(K, B, d, k * nt, args.vel_noise_ratio)
     log(f"{name}: K and B assembled (n = {n}); Cholesky")
     K *= s
     K.reshape(-1, order="A")[:: n + 1] += 1.0
