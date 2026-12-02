@@ -1,10 +1,13 @@
 #!/usr/bin/env python
 """Compare a param_error.py output with stored reference values (same keys):
 
-    python frontier/tools/check_param_error.py --new NEW.json --ref REF.json [--rtol 1e-5]
+    python frontier/tools/check_param_error.py --new NEW.json --ref REF.json [--rtol 3e-5]
 
 Every design of NEW must be in REF; all four errors (m_int_rel_err_{noisy,clean}: time-integrated,
 m_rel_err_{noisy,clean}: space-time) are compared in relative terms.  Exit code 0 = all within --rtol.
+param_error.py correlates in fp32 (complex64 FFT) and the cumulative time integral amplifies that rounding:
+between sites (cuFFT / rocFFT, different rank counts) the time-integrated errors agree to about 1e-5
+relative, the space-time ones to about 1e-7.
 """
 import argparse
 import json
@@ -15,7 +18,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--new", required=True)
     ap.add_argument("--ref", required=True)
-    ap.add_argument("--rtol", type=float, default=1e-5)
+    ap.add_argument("--rtol", type=float, default=3e-5)
     a = ap.parse_args()
     new, ref = json.load(open(a.new))["errors"], json.load(open(a.ref))["errors"]
     worst, miss, n = {}, [], 0
