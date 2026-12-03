@@ -454,15 +454,21 @@ def cholesky_ex_looped(A, upper=False):
     return L.reshape(A.shape), info.reshape(A.shape[:-2])
 
 
+def _chol_loop(A):
+    # AOED_CHOL_LOOP=1: every batched factorisation goes through the non-batched routine (diagnostic / fallback
+    # for failures of the batched potrf outside the measured fp32 window)
+    return _chol_bad(A) or (A.dim() > 2 and os.environ.get("AOED_CHOL_LOOP", "0") == "1")
+
+
 def _p_cholesky_ex(A, *, upper=False, check_errors=False, out=None):
-    if _use(A) and _chol_bad(A):
+    if _use(A) and _chol_loop(A):
         L, info = cholesky_ex_looped(A, upper=upper)
         return torch.return_types.linalg_cholesky_ex((L, info)) if out is None else _copy_out((L, info), out)
     return _ORIG["cholesky_ex"](A, upper=upper, check_errors=check_errors, out=out)
 
 
 def _p_cholesky(A, *, upper=False, out=None):
-    if _use(A) and _chol_bad(A):
+    if _use(A) and _chol_loop(A):
         L, info = cholesky_ex_looped(A, upper=upper)
         bad = torch.nonzero(info.reshape(-1) > 0).flatten()
         if bad.numel():
