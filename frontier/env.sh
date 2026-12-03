@@ -58,6 +58,12 @@ export AOED_MAX_GAP=${AOED_MAX_GAP:-16}            # sensors closer than this sh
 # GEMM operand layout rocBLAS runs fast in fp64 (MI210, ahist nt=420, k = 100: score 0.41 -> 0.26 s per candidate;
 # same products, only the fp64 summation order changes; the stored factor is unchanged)
 export AOED_SV_COL_PANELS=${AOED_SV_COL_PANELS:-1}
+# The default Orion layout keeps the first 128 GiB of a large file on ONE disk OST (8 beyond): 64 ranks reading
+# the flat K operators saturate it.  work_striped/ holds 64-stripe copies (work_striped/make_copies.sh, compared
+# byte for byte with the inputs; VERIFIED is written only then).  The inputs themselves are never modified.
+if [ -z "${AOED_KFLAT_DIR:-}" ] && [ -f "$AOED_DATA_ROOT/work_striped/VERIFIED" ]; then
+  export AOED_KFLAT_DIR=$AOED_DATA_ROOT/work_striped
+fi
 export PMI_MMAP_SYNC_WAIT_TIME=${PMI_MMAP_SYNC_WAIT_TIME:-900}
 
 # --- launch helpers ---------------------------------------------------------------------------------------

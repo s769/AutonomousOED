@@ -229,11 +229,14 @@ def _read_vec(path):
 
 
 def cascadia_paths(pressure):
+    # AOED_KFLAT_DIR: a directory with identical copies of the two flat K operators to read instead (on OLCF
+    # Orion: wide-striped copies, frontier/README.md section 7)
+    kdir = os.environ.get("AOED_KFLAT_DIR") or FILES
     if pressure == "lag":
-        return dict(K=FILES + "/K_prior_4_lagrangian.h5",
+        return dict(K=kdir + "/K_prior_4_lagrangian.h5",
                     p_noisy=MAIN + "/Fm_true_lagrangian_600_sensors_noisy.h5",
                     p_clean=MAIN + "/Fm_true_lagrangian_600_sensors.h5")
-    return dict(K=FILES + "/K_prior_4.h5", p_noisy=MAIN + "/Fm_true_600_sensors_noisy.h5", p_clean=MAIN + "/Fm_true.h5")
+    return dict(K=kdir + "/K_prior_4.h5", p_noisy=MAIN + "/Fm_true_600_sensors_noisy.h5", p_clean=MAIN + "/Fm_true.h5")
 
 
 VEL_NOISY = {0.0154: OUT + "/vel_noise/data/aug_obs_vec_noisy_{p}_a0.0154.h5"}
@@ -353,9 +356,15 @@ class CascadiaOps(StructuredOps):
 
     def pp_diag(self, P):
         nt = self.nt
+        # the diagonal block of a sensor does not depend on the design: keep it (at most 600 x nt x nt x 8 B =
+        # 0.85 GB per rank), so that only the first designs of a setup pay the nt strided reads per sensor
+        cache = self.__dict__.setdefault("_diag_cache", {})
 
         def one(j):
-            return self._span_rows(np.arange(nt) + j * NT_FULL, [j])
+            b = cache.get(int(j))
+            if b is None:
+                b = cache[int(j)] = self._span_rows(np.arange(nt) + j * NT_FULL, [j])
+            return b
 
         return np.stack([one(j) for j in P])
 
