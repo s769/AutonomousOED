@@ -115,6 +115,18 @@ def test_solve_triangular_column_chunks():
     assert rel(X, torch.linalg.solve_triangular(L, B, upper=False)) < 1e-12
 
 
+@pytest.mark.parametrize("upper", [False, True])
+@pytest.mark.parametrize("n", [100, 300])
+def test_trsm_precomputed_diag_inverses_identical(upper, n):
+    """dinv from diag_block_inverses gives bit-for-bit the same solve as computing it inside trsm_left_."""
+    A = tri((), n, torch.float64, upper, seed=3)
+    B = torch.randn(n, 7, dtype=torch.float64, generator=torch.Generator().manual_seed(4))
+    for nb in (None, 32):
+        ref = rc.trsm_left_(A, B.clone(), upper, nb=nb)
+        dinv = rc.diag_block_inverses(A, upper, nb=nb)
+        assert torch.equal(rc.trsm_left_(A, B.clone(), upper, nb=nb, dinv=dinv), ref)
+
+
 @pytest.mark.parametrize("left", [True, False])
 def test_solve_triangular_empty(left):
     for n, k, b in [(5, 0, ()), (0, 4, ()), (5, 3, (0,))]:

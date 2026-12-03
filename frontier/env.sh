@@ -54,6 +54,10 @@ export AOED_IO_THREADS=${AOED_IO_THREADS:-16}   # preads in flight per rank on t
 # Lustre readahead (measured: 2 to 15 s per block row; 0.2 s with these two settings)
 export AOED_FADV_RANDOM=${AOED_FADV_RANDOM:-1}     # no kernel readahead on the flat K / B descriptors
 export AOED_MAX_GAP=${AOED_MAX_GAP:-16}            # sensors closer than this share one pread (code default 4)
+# select_velocity.py (also cross_eval_gpu / certificates through it): walk the fp32 triangles in column panels, the
+# GEMM operand layout rocBLAS runs fast in fp64 (MI210, ahist nt=420, k = 100: score 0.41 -> 0.26 s per candidate;
+# same products, only the fp64 summation order changes; the stored factor is unchanged)
+export AOED_SV_COL_PANELS=${AOED_SV_COL_PANELS:-1}
 export PMI_MMAP_SYNC_WAIT_TIME=${PMI_MMAP_SYNC_WAIT_TIME:-900}
 
 # --- launch helpers ---------------------------------------------------------------------------------------

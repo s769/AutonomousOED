@@ -424,6 +424,13 @@ Flagged; these work as configured in `frontier/*.sbatch`:
   (blocked trsm from GEMMs and inverted 128 x 128 diagonal blocks; LU solves from that trsm; potrs on column
   chunks); `launch.py` and the self-test install it, `AOED_ROCM_COMPAT=0` disables it. `00_validate`'s
   self-test checks every routine against the CPU at block-row and production sizes.
+* **GEMM layout (select_velocity.py).** rocBLAS fp64 GEMM runs a transposed 2048-row panel against the nt
+  right-hand-side columns at ~5 TF/s on the MI210, against ~22 TF/s for the column-panel form. `env.sh` sets
+  `AOED_SV_COL_PANELS=1`, so `solve_lower_` (right-looking) and `symm_upper_mm` read the stored triangles in
+  column panels: the per-candidate score of `ahist` at nt = 420, k = 100 drops from 0.41 s to 0.26 s. Only the
+  fp64 summation order changes. The factor stored in fp32, the bordering in `append` and `E0` keep the
+  original order. Unset elsewhere, which keeps the original code path. The inverted diagonal blocks of the
+  shim's trsm are cached per greedy step (`GreedyState._tri`); the arithmetic is the same, bit for bit.
 * **Not used** by the study code: cupy, pynvml, `torch.backends.cuda.*`, TF32, `torch.compile`, GPU-aware
   MPI. Every MPI buffer is host numpy (`block_greedy.py:155-168`), and no file is opened with `driver="mpio"`,
   so serial h5py is enough.

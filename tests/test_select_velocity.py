@@ -331,6 +331,11 @@ def test_packed_store_triangle_kernels():
         x = sv.solve_lower_t_(Lv, torch.as_tensor(B).clone(), nb=nb).numpy()
         assert np.allclose(L.T @ x, B, rtol=1e-12, atol=1e-12)
         assert np.allclose(sv.symm_upper_mm(Uv, torch.as_tensor(B), nb=nb).numpy(), M @ B, rtol=1e-12, atol=1e-12)
+        for cols in (False, True):  # row / column panels (AOED_SV_COL_PANELS)
+            x = sv.solve_lower_(Lv, torch.as_tensor(B).clone(), nb=nb, cols=cols).numpy()
+            assert np.allclose(L @ x, B, rtol=1e-12, atol=1e-12)
+            assert np.allclose(sv.symm_upper_mm(Uv, torch.as_tensor(B), nb=nb, cols=cols).numpy(), M @ B,
+                               rtol=1e-12, atol=1e-12)
         x32 = sv.solve_lower_(Lv, torch.as_tensor(B, dtype=torch.float32), nb=nb)  # fp32 arithmetic
         assert x32.dtype == torch.float32 and np.allclose(L @ x32.numpy(), B, rtol=1e-3, atol=1e-3)
     # rank update of the upper triangle leaves the factor (the other triangle) untouched
@@ -344,6 +349,32 @@ def test_packed_store_triangle_kernels():
     P.ensure(n + 5)
     assert P.cap >= n + 5 and np.array_equal(np.tril(P.lower(n).numpy()), before_l)
     assert np.array_equal(np.triu(P.upper(n).numpy()), before_u)
+
+
+@pytest.mark.skipif(not (torch.cuda.is_available() and getattr(torch.version, "hip", None)), reason="ROCm GPU only")
+def test_rocm_diag_inverse_cache_identical():
+    """The per-factor cache of inverted diagonal blocks (GreedyState._tri) changes nothing, bit for bit."""
+    import rocm_compat
+    was = rocm_compat.active()
+    rocm_compat.install()
+    try:
+        n = 300
+        P, L, M = _packed(n, 11)
+        dev = torch.device("cuda")
+        Pg = sv.PackedStore(n, torch.float32, dev)
+        Pg.A.copy_(P.A)
+        Lv = Pg.lower(n)  # strided fp32 view, fp64 right-hand sides: as in score()
+        B = torch.as_tensor(np.random.default_rng(12).standard_normal((n, 6)), device=dev)
+        cache = {}
+        for _ in range(2):  # second pass uses the cached blocks
+            for nb in (64, 128):
+                assert torch.equal(sv.solve_lower_(Lv, B.clone(), nb=nb, cache=cache), sv.solve_lower_(Lv, B.clone(), nb=nb))
+                assert torch.equal(sv.solve_lower_t_(Lv, B.clone(), nb=nb, cache=cache),
+                                   sv.solve_lower_t_(Lv, B.clone(), nb=nb))
+        assert len(cache) == 2 * 7  # blocks [0:64] .. [256:300] and [0:128] .. [256:300] ([256:300] shared)
+    finally:
+        if not was:
+            rocm_compat.uninstall()
 
 
 def test_cholesky_packed_in_one_store():

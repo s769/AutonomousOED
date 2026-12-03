@@ -116,16 +116,23 @@ def _sub_mm_(C, A, B):
         C.sub_(torch.matmul(A, B))
 
 
-def trsm_left_(A, X, upper, unitriangular=False, nb=None, tmp_bytes=None):
+def diag_block_inverses(A, upper, unitriangular=False, nb=None):
+    """The inverted diagonal blocks trsm_left_ computes for tri(A): pass them as ``dinv`` to repeated
+    solves with the same A (same arithmetic, the inversion is done once)."""
+    return _diag_block_inverses(A, upper, unitriangular, min(nb or _nb(), _next_pow2(A.shape[-1])))
+
+
+def trsm_left_(A, X, upper, unitriangular=False, nb=None, tmp_bytes=None, dinv=None):
     """X <- tri(A)^-1 X in place.  A (..., n, n) broadcasts to X (..., n, k), which has the full batch
     shape and no internal overlap.  Only the triangle of A is read; A is never copied beyond its diagonal
     blocks.  Left-looking blocked substitution: for each block row, one GEMM with the solved rows, then
-    the precomputed inverse of the nb x nb diagonal block (as in rocBLAS / MAGMA trsm)."""
+    the precomputed inverse of the nb x nb diagonal block (as in rocBLAS / MAGMA trsm).  ``dinv``:
+    diag_block_inverses(A, upper, unitriangular, nb) from an earlier call with the same A."""
     n, k = A.shape[-1], X.shape[-1]
     if n == 0 or X.numel() == 0:
         return X
     nbe = min(nb or _nb(), _next_pow2(n))
-    Dinv = _diag_block_inverses(A, upper, unitriangular, nbe)
+    Dinv = _diag_block_inverses(A, upper, unitriangular, nbe) if dinv is None else dinv
     if tmp_bytes is None:
         tmp_bytes = _env_int("AOED_ROCM_TRSM_TMP_MB", 512) << 20
     nbatch = X.numel() // max(1, n * k)

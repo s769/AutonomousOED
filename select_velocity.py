@@ -309,29 +309,59 @@ def set_lower_(L, r0, blk):
     dst.copy_(torch.where(_tri_mask(blk.shape[0], L.device, False), blk.to(L.dtype), dst))
 
 
-def solve_lower_(L, B, nb=2048):
+# AOED_SV_COL_PANELS=1 (frontier/env.sh): solve_lower_ and symm_upper_mm stream the stored triangle in column
+# panels (right-looking), so every GEMM has the operand layouts rocBLAS runs fast.  The row-panel forms put a
+# transposed (n x 2048) panel against 2048 x nt columns (fp64: ~5 TF/s on MI250X / MI210, ~22 TF/s for the
+# column-panel form) or contract a 2048 x n row panel over n (~11 TF/s at n = 40000).  Same products,
+# summed in another order (fp64 round-off); default off, so other sites keep the original order.
+_COL_PANELS = os.environ.get("AOED_SV_COL_PANELS", "0") == "1"
+
+
+def _diag_solve_(L, B, j0, j1, upper, cache):
+    """B[j0:j1] <- tri(L_jj)^-1 B[j0:j1] (tri(L_jj)^-T for ``upper``) for the diagonal block L_jj =
+    L[j0:j1, j0:j1].  ``cache`` (a dict, or None) keeps the inverted diagonal blocks of the ROCm
+    triangular solve (rocm_compat) between calls with the same factor -- the arithmetic is unchanged,
+    only the inversion is not repeated.  The owner clears it whenever L changes."""
+    D = torch.tril(L[j0:j1, j0:j1]).to(B.dtype)
+    if upper:
+        D = D.T
+    Bj = B[j0:j1]
+    rc = sys.modules.get("rocm_compat")
+    if cache is not None and rc is not None and rc.active() and rc._use(D, Bj):
+        key = (L.data_ptr(), tuple(L.stride()), j0, j1, bool(upper), B.dtype)
+        dinv = cache.get(key)
+        if dinv is None:
+            dinv = cache[key] = rc.diag_block_inverses(D, upper)
+        B[j0:j1] = rc.trsm_left_(D, Bj.clone(), upper, dinv=dinv)
+    else:
+        B[j0:j1] = torch.linalg.solve_triangular(D, Bj, upper=upper)
+
+
+def solve_lower_(L, B, nb=2048, cache=None, cols=None):
     """B <- L^-1 B in place, panel by panel.  Only the lower triangle of the (possibly strided) view
     L is read.  The arithmetic is that of B: with a double-precision B and a single-precision L the
-    products of the stored entries are exact and accumulate in double precision."""
+    products of the stored entries are exact and accumulate in double precision.  ``cols``: right-looking
+    (column panels; default AOED_SV_COL_PANELS) instead of left-looking; ``cache``: see _diag_solve_."""
     n = L.shape[0]
+    cols = _COL_PANELS if cols is None else cols
     for j0 in range(0, n, nb):
         j1 = min(n, j0 + nb)
-        if j0:
+        if j0 and not cols:
             B[j0:j1].addmm_(L[j0:j1, :j0].to(B.dtype), B[:j0], alpha=-1.0)
-        D = torch.tril(L[j0:j1, j0:j1]).to(B.dtype)
-        B[j0:j1] = torch.linalg.solve_triangular(D, B[j0:j1], upper=False)
+        _diag_solve_(L, B, j0, j1, False, cache)
+        if cols and j1 < n:
+            B[j1:].addmm_(L[j1:, j0:j1].to(B.dtype), B[j0:j1], alpha=-1.0)
     return B
 
 
-def solve_lower_t_(L, B, nb=2048):
-    """B <- L^-T B in place (same conventions as solve_lower_)."""
+def solve_lower_t_(L, B, nb=2048, cache=None):
+    """B <- L^-T B in place (same conventions as solve_lower_; its column panels are already the fast form)."""
     n = L.shape[0]
     for j0 in reversed(range(0, n, nb)):
         j1 = min(n, j0 + nb)
         if j1 < n:
             B[j0:j1].addmm_(L[j1:, j0:j1].to(B.dtype).T, B[j1:], alpha=-1.0)
-        D = torch.tril(L[j0:j1, j0:j1]).to(B.dtype)
-        B[j0:j1] = torch.linalg.solve_triangular(D.T, B[j0:j1], upper=True)
+        _diag_solve_(L, B, j0, j1, True, cache)
     return B
 
 
@@ -369,11 +399,21 @@ def cholesky_packed_(U, L, nb=2048, cb=4096, rows=None):
     return logdet
 
 
-def symm_upper_mm(U, X, nb=2048):
+def symm_upper_mm(U, X, nb=2048, cols=None):
     """M X for the symmetric M whose upper triangle (with diagonal) is stored in the view U.
-    Arithmetic of X (double-precision X with single-precision U: exact products, fp64 sums)."""
+    Arithmetic of X (double-precision X with single-precision U: exact products, fp64 sums).
+    ``cols``: walk U in column panels (default AOED_SV_COL_PANELS, see there) instead of row panels."""
     n = U.shape[0]
     out = torch.zeros_like(X)
+    if _COL_PANELS if cols is None else cols:
+        for q0 in range(0, n, nb):
+            q1 = min(n, q0 + nb)
+            out[q0:q1].addmm_(_sym_from_upper(U[q0:q1, q0:q1].to(X.dtype)), X[q0:q1])
+            if q0:
+                C = U[:q0, q0:q1].to(X.dtype)  # strict upper part of block column q
+                out[:q0].addmm_(C, X[q0:q1])
+                out[q0:q1].addmm_(C.T, X[:q0])
+        return out
     for p0 in range(0, n, nb):
         p1 = min(n, p0 + nb)
         out[p0:p1].addmm_(_sym_from_upper(U[p0:p1, p0:p1].to(X.dtype)), X[p0:p1])
@@ -742,6 +782,7 @@ class GreedyState:
     # -- per-step quantities ----------------------------------------------------------------
     def _drop_factors(self):
         self.E0 = self.gp = None
+        self._tri = {}  # inverted diagonal blocks of the factor (solve_lower_ cache), valid until it changes
         self._value = self._base = None
         for name in ("lam_all", "lamcc", "uS", "USt", "w2", "W2St", "u2S", "g_all", "gcc_all", "S_t"):
             setattr(self, name, None)
@@ -760,7 +801,7 @@ class GreedyState:
             if done is not None:  # every row panel was read once: the queued downdates are applied
                 done()
         if self.goal:
-            self.E0 = solve_lower_(self.P.lower(n), self.Bt * s)
+            self.E0 = solve_lower_(self.P.lower(n), self.Bt * s, cache=self._tri, cols=False)  # kept: original order
             if self.obj == "qoi":
                 G0 = _gram64(self.E0)
                 self.e0sq = float(G0.diagonal().sum())
@@ -828,7 +869,7 @@ class GreedyState:
             cols[c0:c1] = _sym_from_upper(Mu[c0:c1, c0:c1].to(sd))
             if c1 < n:
                 cols[c1:] = Mu[c0:c1, c1:].T
-            solve_lower_t_(L, solve_lower_(L, cols))
+            solve_lower_t_(L, solve_lower_(L, cols, cache=self._tri), cache=self._tri)
             tr += float(cols[c0:c1].diagonal().sum())
         return tr
 
@@ -908,7 +949,7 @@ class GreedyState:
             L = self.P.lower(k * nt)
             R = torch.cat(cols, 1)
             # F = Lt^-1 R; standard A solves in fp64 arithmetic (R stays fp64), the others in fp32
-            Fm = solve_lower_(L, R if (self.stda and self.solve64) else R.to(dt))
+            Fm = solve_lower_(L, R if (self.stda and self.solve64) else R.to(dt), cache=self._tri)
             Fd = Fm.to(sd)  # the small Gram matrices are accumulated in fp64
             Kc = K0 - Fd.T @ Fd
         else:
@@ -975,7 +1016,7 @@ class GreedyState:
                 # Rc = Z^T M_hat Z, Z = [-X; I], X = Kt^-1 R: the Gram matrix of the new rows of G minus
                 # their K-regression on the rows of S.  No Q = Lt^-1 Mt Lt^-T is kept.
                 del Fd
-                X = solve_lower_t_(L, Fm)  # in place: Fm is not needed any more
+                X = solve_lower_t_(L, Fm, cache=self._tri)  # in place: Fm is not needed any more
                 Mu = self._mt_upper(k * nt)
                 MX = symm_upper_mm(Mu, X if self.mx64 else X.to(dt)).to(sd)
                 X = X.to(sd)
@@ -1087,7 +1128,9 @@ class GreedyState:
             d = self.eye + (0.5 * s) * (raw[k] + raw[k].T)
             L = self.P.lower(n_new)
             if k:
-                Y = solve_lower_(self.P.lower(n_k), (s * raw[:k]).reshape(n_k, nt))
+                # left-looking here whatever AOED_SV_COL_PANELS says: Y is stored in the fp32 factor, which so
+                # stays bit-identical across settings (and with designs being resumed)
+                Y = solve_lower_(self.P.lower(n_k), (s * raw[:k]).reshape(n_k, nt), cols=False)
                 d = d - Y.T @ Y
                 L[n_k:, :n_k] = Y.T
             Lc = torch.linalg.cholesky(d)
