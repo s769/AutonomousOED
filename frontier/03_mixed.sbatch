@@ -22,6 +22,10 @@
 set -uo pipefail
 cd "${SLURM_SUBMIT_DIR:-$PWD}" && source frontier/env.sh
 STAGE=${1:-${STAGE:-bases}}
+# The batched fp64 Cholesky of the candidate blocks (block_greedy.scores) ends in "HIP error: illegal memory
+# access" at a fixed pick of A_full600 at alpha = 0.0154, 420 s (reproducible; the non-batched routine is fine):
+# rocm_compat.py then factorises the batch one matrix at a time.
+export AOED_CHOL_LOOP=${AOED_CHOL_LOOP:-1}
 O=$AOED_DATA_ROOT/files/lagr_oed
 NN=${SLURM_NNODES:-1}
 ALPHAS=${ALPHAS:-"0.0154 1"}
