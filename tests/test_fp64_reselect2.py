@@ -149,7 +149,11 @@ def test_compare2_manifest_and_gain_gap(tmp_path, monkeypatch):
     np.savetxt(O / "designs" / "aoptimal_eul_nt256_VP.txt", np.c_[stored, np.arange(175.0)], fmt="%d %.6e")
     np.savetxt(r2dir / "designs" / "f64_aoptimal_eul_nt256_VP.txt", np.c_[f64, np.arange(175.0)], fmt="%d %.6e")
     meta = dict(stored="aoptimal_eul_nt256_VP", stored_file=str(O / "designs" / "aoptimal_eul_nt256_VP.txt"),
-                route="select_velocity", k_storage="fp64", precision_label="fp64 storage and arithmetic")
+                route="select_velocity", k_storage="fp64", m_storage="fp64",
+                precision_label="fp64 storage and arithmetic")
+    r1vp = tmp_path / "results" / "fp64_reselect" / "vp"  # an earlier fp64 design of the same name
+    r1vp.mkdir(parents=True)
+    np.savetxt(r1vp / "aoptimal_eul_nt256_VP_fp64.txt", np.c_[stored, np.arange(175.0)], fmt="%d %.6e")
     json.dump(meta, open(r2dir / "designs" / "f64_aoptimal_eul_nt256_VP.case.json", "w"))
     vs = {str(k): float(k) for k in range(1, 176)}
     json.dump({"values": vs}, open(r2dir / "eval" / "stored__aoptimal_eul_nt256_VP.json", "w"))
@@ -158,11 +162,65 @@ def test_compare2_manifest_and_gain_gap(tmp_path, monkeypatch):
               open(r2dir / "eval" / "f64__frontier.select_velocity.fp64__aoptimal_eul_nt256_VP.json", "w"))
     r2.compare2(types.SimpleNamespace(r2=str(r2dir), case_table=None, results=str(tmp_path / "results")))
     man = json.load(open(r2dir / "manifest.json"))
-    assert len(man) == 1 and tuple(man[0]) == r2.MANIFEST_KEYS
-    m = man[0]
+    assert len(man) == 2 and all(tuple(e) == r2.MANIFEST_KEYS for e in man)
+    assert man[0]["superseded"] is True and man[0]["first_diff_k"] is None and man[0]["k_storage"] == "fp32-stored"
+    m = man[1]
+    assert m["superseded"] is False and m["m_storage"] == "fp64"
     assert m["name"] == "f64_aoptimal_eul_nt256_VP" and m["first_diff_k"] == 10 and m["differs"] is False
     assert m["alpha"] == 1.0 and m["velocity"] == "paired" and m["route"] == "select_velocity"
-    g = list(json.load(open(r2dir / "compare2" / "summary.json")).values())[0]["gain_gap"]
+    g = [v for v in json.load(open(r2dir / "compare2" / "summary.json")).values() if v["gain_gap"]][0]["gain_gap"]
     assert g["k"] == 10 and g["fp64_pick"] == 10 and g["stored_pick"] == 9
     assert g["gain_fp64_pick"] == pytest.approx(1.25) and g["gain_stored_pick"] == pytest.approx(1.0)
     assert (r2dir / "README.md").exists()
+
+
+@pytest.mark.parametrize("pressure", ["eul", "lag"])
+def test_build_m_weighted_dtype(tmp_path, monkeypatch, pressure):
+    """build_m_weighted.py --dtype float64: the fp64 files hold the fp64 transforms, and rounding them gives the
+    default fp32 output byte for byte (same arithmetic, only the storage differs)."""
+    import build_gram as bg
+    import build_m_weighted as bmw
+    import build_m_inputs as bmi
+
+    ns, nt0 = 4, 6
+    monkeypatch.setattr(bmw, "NS", ns)
+    monkeypatch.setattr(bmw, "NT", nt0)
+    M = _sym(ns * nt0, 7)
+    src = str(tmp_path / "M_eul_nt6_2d.h5")
+    bg.create_output(src, ns, nt0, stripe=0, dtype="f8")
+    with h5py.File(src, "r+") as h:
+        h["M_matrix"][...] = M
+    os.remove(src + ".chunk_offsets.npy")  # read-only source tree: offsets are rebuilt from the chunk index
+    rng = np.random.default_rng(8)
+    a2, g2 = rng.standard_normal((ns, ns, nt0)), _sym(ns, 9)
+    np.savez(tmp_path / "a2.npz", a2_tensor=a2)
+    np.savez(tmp_path / "g2.npz", gamma2=g2)
+    files = {}
+    for dt in ("float32", "float64"):
+        out = tmp_path / dt
+        out.mkdir()
+        args = types.SimpleNamespace(src=src, out_dir=str(out), kinds=["disp", "hist"], pressures=[pressure],
+                                     windows=[nt0, 4], a2=str(tmp_path / "a2.npz"), gamma2=str(tmp_path / "g2.npz"),
+                                     work=str(out / "work"), threads=2, stripe=0, dtype=dt,
+                                     src_offsets=str(tmp_path / "offs.npy"))
+        bmw.cmd_create(args)
+        bmw.cmd_run(args)
+        assert bmw.cmd_verify(args) == 0
+        files[dt] = args
+    rg = bmw.lc.rho_g()
+    for kind in ("disp", "hist"):
+        for nt in (nt0, 4):
+            with h5py.File(bmw.out_path(str(tmp_path / "float32"), kind, pressure, nt)) as h:
+                f32 = h["M_matrix"][:]
+            with h5py.File(bmw.out_path(str(tmp_path / "float64"), kind, pressure, nt)) as h:
+                f64 = h["M_matrix"][:]
+            assert f32.dtype == np.float32 and f64.dtype == np.float64
+            assert np.array_equal(f64.astype(np.float32), f32)
+            for i in range(ns):  # independent recomputation of row strip i
+                X = M[i * nt0:(i + 1) * nt0].reshape(nt0, ns, nt0).transpose(1, 0, 2)
+                if pressure == "lag":
+                    X = X - bmi.lagrangian_correction(a2, g2, i, nt0, rg).transpose(1, 0, 2)
+                Q = bmw.disp_from_m(X)
+                Y = Q if kind == "disp" else bmw.hist_from_disp(Q, nt0)
+                exp = Y[:, :nt, :nt].transpose(1, 0, 2).reshape(nt, ns * nt)
+                assert np.array_equal(f64[i * nt:(i + 1) * nt], exp)

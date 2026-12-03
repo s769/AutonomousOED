@@ -10,7 +10,9 @@
 #   STAGE=k64     sbatch -N 4 --export=ALL,STAGE=k64[,BUILD="K:lag_nt420 M:lag_nt420"] frontier/09_fp64_reselect2.sbatch
 #                 fp64 copies of the fp32-stored 2-D K / M files (frontier/tools/build_2d_fp64.py create, run,
 #                 verify) into $R2/K64 and $R2/M64; restartable; a file is used by STAGE=select only once its
-#                 .VERIFIED exists.  Default BUILD: all six (K and M of lag_nt420, eul_nt256, lag_nt256).
+#                 .VERIFIED exists.  Default BUILD: all six (K and M of lag_nt420, eul_nt256, lag_nt256);
+#                 BUILD=W:all builds the fp64 M_disp_* / M_hist_* of all four setups (lagrangian/build_m_weighted.py
+#                 --dtype float64, one pass) and verifies each with build_2d_fp64.py verify --kind Mdisp|Mhist.
 #   STAGE=select  sbatch -N <nodes> --export=ALL,CASES=<case>[,<case>...] frontier/09_fp64_reselect2.sbatch
 #                 (default stage) the cases of the table below, one srun each, in the order given; CASES=groupA,
 #                 groupB, groupOPT or all select by group.  One case per job lets several run in parallel.
@@ -22,7 +24,7 @@
 #                 memory probes of 420 s cases on PROBE_NODES (2) nodes each, in parallel lanes: mode scratch = the
 #                 first iterations from an empty design (killed after PROBE_SECONDS), mode restart = restart from the
 #                 stored design's first PROBE_K (172) sensors and select up to 175.  Output $R2/probe/.
-#   STAGE=eval    sbatch -N 2 --export=ALL,STAGE=eval frontier/09_fp64_reselect2.sbatch
+#   STAGE=eval    sbatch -N 2 --export=ALL,STAGE=eval[,EVAL_RPN=4] frontier/09_fp64_reselect2.sbatch
 #                 fp64 objective of the stored and the fp64 order at every k (frontier/tools/fp64_eval_orders.py:
 #                 select_velocity.GreedyState in fp64 on the fp64-stored inputs, one GPU per design) for every
 #                 finished case whose order differs; restartable.
@@ -148,11 +150,14 @@ kfile() {  # kfile TAG -> path and storage label
   echo "$O/K_${t}_2d.h5 fp32-stored"
 }
 bfile() { [ "$1" = eul_nt420 ] && echo "$F/GFqs_prior_4_2d.h5" || echo "$O/B_$1.h5"; }   # all fp64
-mfile() {  # mfile OBJ TAG -> path and storage label (M_disp / M_hist exist only in fp32: build_m_weighted.py)
+mfile() {  # mfile OBJ TAG -> path and storage label (fp64: $R2/M64, verified; K_STORAGE=fp32: the stored fp32 files)
   local o=$1 t=$2
   case $o in
-    adisp) echo "$O/M_disp_${t}_2d.h5 fp32-stored";;
-    ahist) echo "$O/M_hist_${t}_2d.h5 fp32-stored";;
+    adisp|ahist)
+      local w=${o#a}
+      if [ "$K_STORAGE" = fp64 ]; then
+        verified "$R2/M64/M_${w}_${t}_2d.h5" && echo "$R2/M64/M_${w}_${t}_2d.h5 fp64" || echo "MISSING fp64"
+      else echo "$O/M_${w}_${t}_2d.h5 fp32-stored"; fi;;
     aoptimal)
       if [ "$t" = eul_nt420 ]; then echo "$O/M_eul_nt420_2d.h5 fp64"
       elif [ "$K_STORAGE" = fp64 ]; then
@@ -270,7 +275,30 @@ fi
 if [ "$STAGE" = k64 ]; then
   BUILD=${BUILD:-"K:lag_nt420 K:eul_nt256 K:lag_nt256 M:lag_nt420 M:eul_nt256 M:lag_nt256"}
   for b in $BUILD; do
-    kind=${b%%:*}; tag=${b#*:}; dir=$R2/${kind}64; f=$dir/${kind}_${tag}_2d.h5
+    kind=${b%%:*}; tag=${b#*:}
+    if [ "$kind" = W ]; then  # M_disp / M_hist, all four setups in one pass of build_m_weighted.py --dtype float64
+      dir=$R2/M64; W="--kinds disp hist --pressures eul lag --windows 420 256 --dtype float64 --out-dir $dir"
+      mkdir -p "$dir"
+      $PYL lagrangian/build_m_weighted.py create $W --stripe 32 --src-offsets "$dir/M_eul_nt420_2d.h5.chunk_offsets.npy"
+      sleep 30  # let the new files' size settle on every client
+      aoed_log "build M_disp / M_hist (fp64) on $NN nodes"
+      srun -u -N "$NN" -n $((8 * NN)) -c 7 --export=ALL $PYL lagrangian/build_m_weighted.py run $W --threads 6 \
+        --work "$dir/work_weighted" --src-offsets "$dir/M_eul_nt420_2d.h5.chunk_offsets.npy" \
+        >> "$R2/logs/build_M_weighted.log" 2>&1 </dev/null
+      aoed_log "  run exit $?"
+      if ! $PYL lagrangian/build_m_weighted.py verify $W --work "$dir/work_weighted" >> "$R2/logs/build_M_weighted.log" 2>&1; then
+        aoed_log "  M_disp / M_hist: strips missing, resubmit (no verification yet)"; continue
+      fi
+      for kk in Mdisp Mhist; do for tt in eul_nt420 lag_nt420 eul_nt256 lag_nt256; do
+        f=$dir/M_${kk#M}_${tt}_2d.h5
+        [ -f "$f.VERIFIED" ] && continue
+        srun -u -N "$NN" -n $((8 * NN)) -c 7 --export=ALL $PYL $TOOLS/build_2d_fp64.py verify --kind $kk --tag $tt \
+          --out-dir "$dir" >> "$R2/logs/verify_${kk}_${tt}.log" 2>&1 </dev/null
+        [ -f "$f.VERIFIED" ] && aoed_log "  $f VERIFIED" || aoed_log "  $f not verified yet"
+      done; done
+      continue
+    fi
+    dir=$R2/${kind}64; f=$dir/${kind}_${tag}_2d.h5
     if [ -f "$f.VERIFIED" ]; then aoed_log "$f verified"; continue; fi
     mkdir -p "$dir"; lfs setstripe -c 16 "$dir" 2>/dev/null || true
     $PYL $TOOLS/build_2d_fp64.py create --kind "$kind" --tag "$tag" --out-dir "$dir"
@@ -318,7 +346,9 @@ fi
 
 if [ "$STAGE" = eval ]; then
   $PYL $TOOLS/fp64_reselect.py evaljobs --r2 "$R2" --out "$R2/eval/jobs.json" ${EVAL_ALL:+--all}
-  aoed_srun "$NN" $AOED_PY $TOOLS/fp64_eval_orders.py --jobs "$R2/eval/jobs.json" --out-dir "$R2/eval" \
+  # EVAL_RPN: evaluations per node; 420 s paired standard A / adisp / ahist pin a 43 GB Kt in host memory per task
+  # (kt_host, as the selection): use EVAL_RPN=4 when they are among the jobs
+  srun_rpn "$NN" "${EVAL_RPN:-8}" $AOED_PY $TOOLS/fp64_eval_orders.py --jobs "$R2/eval/jobs.json" --out-dir "$R2/eval" \
     >> "$R2/logs/eval_$JOB.log" 2>&1
   aoed_log "eval exit $?"
 fi

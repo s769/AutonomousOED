@@ -21,11 +21,13 @@ matrix (Np stays the 420 parameter steps), and the Lagrangian files come from th
 (M_eul - build_m_inputs.lagrangian_correction with a2, gamma2), exactly as for standard A.
 
 One pass over the fp64 primary M_eul_nt420_2d.h5 (pread of its pre-allocated chunks) writes every
-requested (kind, pressure, window) file as fp32 2-D chunked HDF5 with pre-allocated chunks (build_gram.
-create_output, pwrite), attribute time_weight = ones | hist.  Row strips are dealt out over SLURM tasks;
+requested (kind, pressure, window) file as fp32 (default; --dtype float64 for fp64 copies) 2-D chunked HDF5
+with pre-allocated chunks (build_gram.create_output, pwrite), attribute time_weight = ones | hist.  The
+chunk offsets of the primary are read from <src>.chunk_offsets.npy, or (--src-offsets FILE, created from the
+primary's chunk index when missing) from another location when the source directory is read-only.  Row strips are dealt out over SLURM tasks;
 a marker per strip makes the run restartable.
 
-    python build_m_weighted.py create [--kinds disp hist]                  (once, before the run)
+    python build_m_weighted.py create [--kinds disp hist] [--dtype float64]  (once, before the run)
     srun -n P python build_m_weighted.py run --work DIR [--kinds disp hist]
     python build_m_weighted.py verify --work DIR                            (all strips done, attrs)
 """
@@ -39,6 +41,7 @@ import lagr_common as lc  # noqa: E402
 
 NS, NT = 600, 420
 KIND_WEIGHT = {"disp": "ones", "hist": "hist"}
+DTYPE_CODE = {"float32": "f4", "float64": "f8"}  # output storage (build_gram.create_output codes)
 t00 = time.time()
 
 
@@ -84,13 +87,26 @@ def outputs(args):
     return [(k, p, nt) for k in args.kinds for p in args.pressures for nt in args.windows]
 
 
+def open_retry(path, tries=30):
+    """h5py.File(path, "r"), retried: a file just created on another node can briefly show a short size on Lustre."""
+    for n in range(tries):
+        try:
+            return h5py.File(path, "r")
+        except OSError:
+            if n == tries - 1:
+                raise
+            time.sleep(2)
+
+
 def cmd_create(args):
     import build_gram as bg
+    if getattr(args, "src_offsets", None):  # once here, not in every task of the run
+        src_offsets(args.src, args.src_offsets)
     for kind, p, nt in outputs(args):
         path = out_path(args.out_dir, kind, p, nt)
         attrs = dict(time_weight=KIND_WEIGHT[kind], lagrangian=int(p == "lag"), param_steps=NT, source=args.src,
                      builder="build_m_weighted.py", kind=kind)
-        bg.create_output(path, NS, nt, attrs=attrs, stripe=args.stripe, dtype="f4")
+        bg.create_output(path, NS, nt, attrs=attrs, stripe=args.stripe, dtype=DTYPE_CODE[args.dtype])
         os.system(f"chgrp m5080 {path} {path}.chunk_offsets.npy 2>/dev/null; chmod g+rw {path} {path}.chunk_offsets.npy")
 
 
@@ -112,12 +128,33 @@ def read_strip(fd, offs, i, nt, pool):
     return strip  # [j, t, t']
 
 
-def write_strip(fd, offs, i, X, nt, pool):
-    """X: (NS, NT, NT) [j, t, t'] (fp64); writes the leading (nt, nt) of every block as fp32."""
-    blocks = np.ascontiguousarray(X[:, :nt, :nt], dtype=np.float32)
+def write_strip(fd, offs, i, X, nt, pool, dtype=np.float32):
+    """X: (NS, NT, NT) [j, t, t'] (fp64); writes the leading (nt, nt) of every block in dtype (default fp32)."""
+    blocks = np.ascontiguousarray(X[:, :nt, :nt], dtype=dtype)
     futs = [pool.submit(os.pwrite, fd, blocks[j].data, int(offs[i, j])) for j in range(NS)]
     for f in futs:
-        assert f.result() == nt * nt * 4
+        assert f.result() == nt * nt * blocks.itemsize
+
+
+def src_offsets(src, path=None):
+    """(NS, NS) byte offsets of the (NT, NT) chunks of the primary: <src>.chunk_offsets.npy (build_gram), or
+    ``path``, written from the chunk index of the primary when it does not exist yet (read-only source tree)."""
+    path = path or src + ".chunk_offsets.npy"
+    if os.path.exists(path):
+        return np.load(path)
+    offs = -np.ones((NS, NS), dtype=np.int64)
+    with h5py.File(src, "r") as h:
+        def cb(info):
+            r, c = info.chunk_offset
+            assert info.size == NT * NT * 8 and info.filter_mask == 0
+            offs[r // NT, c // NT] = info.byte_offset
+
+        h["M_matrix"].id.chunk_iter(cb)
+    assert (offs >= 0).all()
+    tmp = f"{path}.tmp{os.getpid()}.npy"
+    np.save(tmp, offs)
+    os.replace(tmp, path)
+    return offs
 
 
 def cmd_run(args):
@@ -129,13 +166,14 @@ def cmd_run(args):
         d = h["M_matrix"]
         assert d.shape == (NS * NT, NS * NT) and d.dtype == np.float64 and d.chunks == (NT, NT), (d.shape, d.dtype, d.chunks)
         assert str(d.attrs.get("time_weight", "identity")) == "identity"
-    offs_src = np.load(args.src + ".chunk_offsets.npy")
+    offs_src = src_offsets(args.src, args.src_offsets)
+    out_dt = np.dtype(args.dtype)
     fd_src = os.open(args.src, os.O_RDONLY)
     outs = {}
     for kind, p, nt in outputs(args):
         path = out_path(args.out_dir, kind, p, nt)
-        with h5py.File(path, "r") as h:  # the blocks are written as fp32: the file must be fp32
-            assert h["M_matrix"].dtype == np.float32 and h["M_matrix"].chunks == (nt, nt), path
+        with open_retry(path) as h:  # the blocks are written in --dtype: the file must have that dtype
+            assert h["M_matrix"].dtype == out_dt and h["M_matrix"].chunks == (nt, nt), (path, h["M_matrix"].dtype)
         outs[(kind, p, nt)] = (os.open(path, os.O_WRONLY), np.load(path + ".chunk_offsets.npy"))
     rg = lc.rho_g()
     if "lag" in args.pressures:
@@ -163,7 +201,7 @@ def cmd_run(args):
                 info[f"max_{kind}_{p}"] = float(np.abs(Y).max())
                 for nt in args.windows:
                     fd, offs = outs[(kind, p, nt)]
-                    write_strip(fd, offs, i, Y, nt, pool)
+                    write_strip(fd, offs, i, Y, nt, pool, out_dt)
             del X, Q, res
         for fd, _ in outs.values():
             os.fsync(fd)
@@ -180,13 +218,17 @@ def cmd_run(args):
 def cmd_verify(args):
     missing = [i for i in range(NS) if not os.path.exists(f"{args.work}/strip_{i:03d}.done")]
     print(f"strips done: {NS - len(missing)}/{NS}" + (f", missing {missing[:20]}" if missing else ""))
+    bad = 0
     for kind, p, nt in outputs(args):
         path = out_path(args.out_dir, kind, p, nt)
         with h5py.File(path, "r") as h:
             d = h["M_matrix"]
+            if d.dtype != np.dtype(args.dtype) or d.chunks != (nt, nt):
+                print(f"{path}: dtype {d.dtype}, chunks {d.chunks}; expected {args.dtype}, ({nt}, {nt})")
+                bad += 1
             print(path, d.shape, d.dtype, d.chunks, {k: (v.decode() if isinstance(v, bytes) else v) for k, v in d.attrs.items()},
                   f"{os.path.getsize(path) / 1e9:.1f} GB")
-    return 0 if not missing else 1
+    return 0 if not (missing or bad) else 1
 
 
 def main():
@@ -202,6 +244,9 @@ def main():
     ap.add_argument("--work", default=None)
     ap.add_argument("--threads", type=int, default=16)
     ap.add_argument("--stripe", type=int, default=32)
+    ap.add_argument("--dtype", choices=tuple(DTYPE_CODE), default="float32", help="storage of the output files")
+    ap.add_argument("--src-offsets", default=None,
+                    help="chunk offsets of --src (default <src>.chunk_offsets.npy; created here if missing)")
     args = ap.parse_args()
     if args.cmd != "create" and not args.work:
         ap.error("--work is required")

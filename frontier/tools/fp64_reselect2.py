@@ -29,7 +29,8 @@ O = aoed_paths.OUT
 FILES = aoed_paths.FILES
 BUDGET = 175
 MANIFEST_KEYS = ("name", "stored", "file", "setup", "objective", "velocity", "alpha", "differs", "first_diff_k",
-                 "k_storage", "route", "machine")
+                 "k_storage", "route", "machine", "m_storage", "superseded")
+M_OBJECTIVES = ("aoptimal", "adisp", "ahist")  # objectives that read an M file
 R1_BG = [("qoi", s) for s in ("eul_nt420", "lag_nt420", "eul_nt256", "lag_nt256")] + \
         [("aqoi", "eul_nt420"), ("aqoi", "lag_nt420"), ("aqoi", "eul_nt256"), ("doptimal", "eul_nt420")]
 
@@ -138,8 +139,8 @@ def r2_cases(r2):
 
 
 def fp64_inputs(setup, objective, r2):
-    """K, B, M of a setup in fp64 storage where an fp64 file exists (the inputs of STAGE=select with K_STORAGE=fp64):
-    (K, B, M, label); M_disp / M_hist exist only in fp32."""
+    """K, B, M of a setup in fp64 storage where a verified fp64 file exists (the inputs of STAGE=select with
+    K_STORAGE=fp64), else the stored fp32 file: (K, B, M, label)."""
     t = setup.split("_VP")[0]
     if t == "eul_nt420":
         K, B = f"{FILES}/K_prior_4_2d_rebuilt.h5", f"{FILES}/GFqs_prior_4_2d.h5"
@@ -154,8 +155,11 @@ def fp64_inputs(setup, objective, r2):
             M = f"{O}/M_{t}_2d.h5"
             label.append("fp32-stored M")
     elif objective in ("adisp", "ahist"):
-        M = f"{O}/M_{'disp' if objective == 'adisp' else 'hist'}_{t}_2d.h5"
-        label.append(f"fp32-stored {os.path.basename(M)}")
+        name = f"M_{'disp' if objective == 'adisp' else 'hist'}_{t}_2d.h5"
+        M = f"{r2}/M64/{name}"
+        if not os.path.exists(M + ".VERIFIED"):
+            M = f"{O}/{name}"
+            label.append(f"fp32-stored {name}")
     return K, B, M, "; ".join(label) or "fp64"
 
 
@@ -210,7 +214,12 @@ def manifest_entries(r2, res):
         if len(s64) < BUDGET:
             return
         info = dp.parse_name(stored, 1.0)
-        ent.append(dict(name=f"f64_{stored}", stored=stored, file=f, setup=info["setup"], objective=info["objective"],
+        mst = (meta or {}).get("m_storage")
+        if info["objective"] not in M_OBJECTIVES:
+            mst = None
+        elif not meta:  # no fp64 design of an M objective predates round 2; label conservatively
+            mst = "fp32-stored"
+        ent.append(dict(m_storage=mst, superseded=False, name=f"f64_{stored}", stored=stored, file=f, setup=info["setup"], objective=info["objective"],
                         velocity=info["velocity"], alpha=info["alpha"] if info["velocity"] == "paired" else None,
                         differs=set(s64[:BUDGET]) != set(sst[:BUDGET]), first_diff_k=first_diff(s64, sst),
                         k_storage=kst, route=route, machine=machine,
@@ -227,6 +236,9 @@ def manifest_entries(r2, res):
         add(os.path.basename(f)[: -len("_fp64.txt")], f, "select_velocity", "fp32-stored", "frontier")
     for case, f, meta in r2_cases(r2):
         add(case, f, meta["route"], meta["k_storage"], "frontier", meta)
+    last = {e["name"]: n for n, e in enumerate(ent)}  # later entries of a name supersede the earlier ones
+    for n, e in enumerate(ent):
+        e["superseded"] = last[e["name"]] != n
     return ent
 
 
@@ -362,9 +374,11 @@ def write_readme(r2, ent, summary, case_table):
          "Inputs: K from `K64/` (fp64 copies of the fp32-stored 2-D K, built by `frontier/tools/build_2d_fp64.py` from "
          "the fp64 sources and verified: `K64/*.verify.json`) or `K_prior_4_2d_rebuilt.h5` (Eulerian 420 s, fp64); "
          "M for standard A from `M64/` (fp64, build_m_inputs.py arithmetic) or `M_eul_nt420_2d.h5` (fp64); "
-         "B files, Kq and the velocity tensors are fp64 as stored. "
-         "M_disp_* / M_hist_* exist only in fp32 (`lagrangian/build_m_weighted.py` writes fp32): every adisp / ahist "
-         "result is **fp64 arithmetic on fp32-stored M_disp / M_hist**.", "",
+         "M_disp / M_hist from `M64/` (fp64, `lagrangian/build_m_weighted.py --dtype float64`, verified as the "
+         "others); B files, Kq and the velocity tensors are fp64 as stored. A case run on an fp32-stored file "
+         "carries the label \"fp64 arithmetic on fp32-stored <file>\" (column precision label; `m_storage` in "
+         "manifest.json and the case json). `superseded` = true marks an earlier fp64 design of the same name "
+         "(round 1 on fp32-stored K, redone in round 2).", "",
          "| case | route | inputs | precision label | machine | first differing k | set differs | gain gap at k* |",
          "|---|---|---|---|---|---|---|---|"]
     for key, s in sorted(summary.items()):

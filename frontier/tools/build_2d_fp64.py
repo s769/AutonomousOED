@@ -70,6 +70,8 @@ def spec(kind, tag):
     """Source and reference of one output file."""
     p, nts = tag.split("_nt")
     nt, lag = int(nts), p == "lag"
+    if kind == "K" and (p, nt) == ("eul", NT):
+        raise SystemExit("K_prior_4_2d_rebuilt.h5 (Eulerian 420 s) is already fp64")
     if kind == "K":
         if (p, nt) == ("eul", NT):
             raise SystemExit("K_prior_4_2d_rebuilt.h5 (Eulerian 420 s) is already fp64")
@@ -80,11 +82,28 @@ def spec(kind, tag):
         flat = kflat("K_prior_4_lagrangian.h5" if lag else "K_prior_4.h5")
         return dict(kind=kind, tag=tag, nt=nt, lag=lag, src=src, flat=flat, dset="K_matrix",
                     ref=f"{OUT}/K_{tag}_2d.h5", name=f"K_{tag}_2d.h5")
+    if kind in ("Mdisp", "Mhist"):  # written by lagrangian/build_m_weighted.py --dtype float64; checked here
+        w = kind[1:]
+        src = dict(path=f"{OUT}/M_eul_nt420_2d.h5", dset="M_matrix", flat=False, lag_corr=lag, weight=w)
+        return dict(kind=kind, tag=tag, nt=nt, lag=lag, src=src, flat=None, dset="M_matrix",
+                    ref=f"{OUT}/M_{w}_{tag}_2d.h5", name=f"M_{w}_{tag}_2d.h5")
     if (p, nt) == ("eul", NT):
         raise SystemExit("M_eul_nt420_2d.h5 is already fp64")
     src = dict(path=f"{OUT}/M_eul_nt420_2d.h5", dset="M_matrix", flat=False, lag_corr=lag)
     return dict(kind=kind, tag=tag, nt=nt, lag=lag, src=src, flat=None, dset="M_matrix",
                 ref=f"{OUT}/M_{tag}_2d.h5", name=f"M_{tag}_2d.h5")
+
+
+def open_h5(path, tries=30):
+    """h5py.File(path, "r", rdcc_nbytes=0), retried: on Orion a file written by pwrite from other nodes can briefly
+    report a short size to a client (HDF5: "truncated file"); it settles within seconds."""
+    for n in range(tries):
+        try:
+            return h5py.File(path, "r", rdcc_nbytes=0)
+        except OSError:
+            if n == tries - 1:
+                raise
+            time.sleep(2)
 
 
 def read_2d_rows(d, r0, r1):
@@ -100,9 +119,34 @@ def read_2d_rows(d, r0, r1):
 _CORR = {}
 
 
+def weighted_row(sp, i):
+    """Row block i of M_disp / M_hist in fp64, recomputed here as build_m_weighted.py does, but read through h5py
+    (not the chunk preads of the builder): strip of M_eul_nt420 -> [Lagrangian correction] -> disp_from_m
+    [-> hist_from_disp, Np = 420] -> leading (nt, nt) of every block."""
+    import build_m_inputs as bmi
+    import build_m_weighted as bmw
+    import lagr_common as lc
+
+    src = sp["src"]
+    with h5py.File(src["path"], "r", rdcc_nbytes=0) as h:
+        X = read_2d_rows(h[src["dset"]], i * NT, (i + 1) * NT).reshape(NT, NS, NT).transpose(1, 0, 2)  # [j, t, t']
+    if src["lag_corr"]:
+        if not _CORR:
+            _CORR.update(a=np.load(f"{OUT}/a2_tensor_600_sensors.npz")["a2_tensor"],
+                         g=np.load(f"{OUT}/gamma2_red_600_sensors.npz")["gamma2"], rg=lc.rho_g())
+        X = X - bmi.lagrangian_correction(_CORR["a"], _CORR["g"], i, NT, _CORR["rg"]).transpose(1, 0, 2)
+    Y = bmw.disp_from_m(X)
+    if src["weight"] == "hist":
+        Y = bmw.hist_from_disp(Y, NT)
+    nt = sp["nt"]
+    return np.ascontiguousarray(Y[:, :nt, :nt].transpose(1, 0, 2).reshape(nt, NS * nt), dtype=np.float64)
+
+
 def source_row(sp, i):
     """Row block i of the output in fp64, (nt, NS * nt), computed as the original builders do."""
     nt, src = sp["nt"], sp["src"]
+    if "weight" in src:
+        return weighted_row(sp, i)
     with h5py.File(src["path"], "r", rdcc_nbytes=0) as h:
         d = h[src["dset"]]
         if src["flat"]:
@@ -222,10 +266,12 @@ def cmd_verify(sp, out_dir, n_sample, seed, rows=None):
     os.makedirs(vdir, exist_ok=True)
     prog = path + ".progress"
     nprog = len(glob.glob(f"{prog}/row_*"))
+    if "weight" in sp["src"]:  # build_m_weighted.py marks finished strips in its work directory
+        nprog = len(glob.glob(f"{out_dir}/work_weighted/strip_*.done"))
     rng = np.random.default_rng(seed)
     sample = sorted(set([0, NS - 1] + rng.choice(NS, min(n_sample, NS), replace=False).tolist()))
     allrows = list(range(NS)) if rows is None else rows
-    with h5py.File(path, "r", rdcc_nbytes=0) as h64, h5py.File(sp["ref"], "r", rdcc_nbytes=0) as h32:
+    with open_h5(path) as h64, open_h5(sp["ref"]) as h32:
         d64, d32 = h64[sp["dset"]], h32[sp["dset"]]
         assert d64.dtype == np.float64 and d64.shape == d32.shape and d64.chunks == d32.chunks
         hf = h5py.File(sp["flat"], "r") if sp["flat"] else None
@@ -297,8 +343,9 @@ def cmd_verify(sp, out_dir, n_sample, seed, rows=None):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cmd", choices=("create", "run", "verify"))
-    ap.add_argument("--kind", choices=("K", "M"), required=True)
-    ap.add_argument("--tag", required=True, choices=("lag_nt420", "eul_nt256", "lag_nt256"))
+    ap.add_argument("--kind", choices=("K", "M", "Mdisp", "Mhist"), required=True,
+                    help="Mdisp / Mhist: verify only (the files are written by build_m_weighted.py --dtype float64)")
+    ap.add_argument("--tag", required=True, choices=("lag_nt420", "eul_nt256", "lag_nt256", "eul_nt420"))
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--n-sample", type=int, default=10, help="verify: random row blocks checked against the source")
     ap.add_argument("--seed", type=int, default=7)
@@ -306,6 +353,8 @@ def main():
     ap.add_argument("--max-rows", type=int, default=None, help="run: at most this many row blocks per task (testing)")
     a = ap.parse_args()
     sp = spec(a.kind, a.tag)
+    if a.kind in ("Mdisp", "Mhist") and a.cmd != "verify":
+        raise SystemExit("M_disp / M_hist are built by lagrangian/build_m_weighted.py --dtype float64")
     if a.cmd == "create":
         cmd_create(sp, a.out_dir)
     elif a.cmd == "run":
