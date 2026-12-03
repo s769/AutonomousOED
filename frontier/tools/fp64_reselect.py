@@ -4,6 +4,8 @@ the stored (fp32-arithmetic select_sensors.py) designs.
 
     python frontier/tools/fp64_reselect.py spec --out DIR          run_study.py specs DIR/fp64_<setup>.json
     python frontier/tools/fp64_reselect.py compare --runs DIR --out DIR2 [--vp DIR3]
+    python frontier/tools/fp64_reselect.py {casejson,bgdesign,evaljobs,compare2} ...   round 2 (fp64_reselect2.py,
+                                                                                     frontier/09_fp64_reselect2.sbatch)
 
 Route: mixed_obs/block_greedy.py through run_study.py (one group "F64_<obj>" per design: no forced channels,
 pressure candidates of all 600 sensors, greedy to 175).  Everything is fp64 and it reads the flat fp64 AutInv
@@ -28,6 +30,9 @@ import numpy as np
 sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 import aoed_paths  # noqa: E402
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import fp64_reselect2 as r2  # noqa: E402  (round 2: casejson, bgdesign, evaljobs, compare2)
+
 # (objective, setup) of the designs to re-select: the four goal-D designs, the 420 s goal-A designs and goal A
 # at 256 s Eulerian (aqoi_lag_nt256 was re-run in fp64 on Perlmutter, verification/check3_precision), and the
 # Eulerian 420 s D design (the other three D designs were re-run there too).
@@ -36,14 +41,17 @@ DESIGNS = [("qoi", s) for s in ("eul_nt420", "lag_nt420", "eul_nt256", "lag_nt25
 PREFIXES = [10, 25, 50, 75, 100, 125, 150, 175]
 
 
-def spec(out, budget=175):
+def spec(out, budget=175, designs=None, file=None):
+    """designs: [(objective, setup)] (default DESIGNS, round 1); file: write one spec (single setup) there."""
+    designs = DESIGNS if designs is None else designs
     os.makedirs(out, exist_ok=True)
-    for setup in sorted({s for _, s in DESIGNS}):
+    for setup in sorted({s for _, s in designs}):
         groups = [{"name": f"F64_{o}", "base": "none", "columns": {"p": "all"}, "forced": [], "prefixes": PREFIXES,
                    "branches": [{"name": f"g_{o}", "objective": o, "candidates": "p", "budget": budget}]}
-                  for o, s in DESIGNS if s == setup]
-        json.dump({"setup": setup, "groups": groups}, open(f"{out}/fp64_{setup}.json", "w"))
-        print(f"{out}/fp64_{setup}.json", [g["name"] for g in groups])
+                  for o, s in designs if s == setup]
+        path = file or f"{out}/fp64_{setup}.json"
+        json.dump({"setup": setup, "groups": groups}, open(path, "w"))
+        print(path, [g["name"] for g in groups])
 
 
 def compare(runs, out, evk_csv, designs_dir, vp_dir=None):
@@ -105,6 +113,9 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("spec")
     s.add_argument("--out", required=True)
+    s.add_argument("--designs", default=None, help="round 2: comma list obj:setup instead of the round-1 list")
+    s.add_argument("--file", default=None, help="round 2: write the (single-setup) spec to this file")
+    r2.add_parsers(sub)
     s = sub.add_parser("compare")
     s.add_argument("--runs", required=True)
     s.add_argument("--out", required=True)
@@ -113,9 +124,11 @@ def main():
     s.add_argument("--designs", default=aoed_paths.OUT + "/designs")
     a = ap.parse_args()
     if a.cmd == "spec":
-        spec(a.out)
-    else:
+        spec(a.out, designs=[tuple(x.split(":")) for x in a.designs.split(",")] if a.designs else None, file=a.file)
+    elif a.cmd == "compare":
         compare(a.runs, a.out, a.error_vs_k, a.designs, a.vp)
+    else:
+        r2.run(a)
 
 
 if __name__ == "__main__":
