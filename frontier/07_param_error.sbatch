@@ -14,13 +14,14 @@
 #   sbatch frontier/07_param_error.sbatch        every design without an error yet, in chunks of MAXD designs:
 #                                                sweeps_a<alpha>/runs/param_errors_f<job>_<i>.json and
 #                                                mixed_obs_a<alpha>/param_errors_f<job>_<i>.json
-#                                                (WHAT="sweeps mixed", ALPHAS="0.0154 1" restrict it)
+#                                                (WHAT="sweeps paired mixed", ALPHAS="0.0154 1" restrict it;
+#                                                paired = the paired-noise runs, sweeps_paired_noise_a<alpha>)
 # Restartable: a chunk interrupted by the time limit leaves no output and is redone by the next job.  One pass over
 # the tree (4.9 TB) per chunk.  Afterwards: the collect stages of 02_sweeps and 03_mixed.
 set -uo pipefail
 cd "${SLURM_SUBMIT_DIR:-$PWD}" && source frontier/env.sh
 STAGE=${1:-${STAGE:-run}}
-WHAT=${WHAT:-"sweeps mixed"}
+WHAT=${WHAT:-"sweeps paired mixed"}
 ALPHAS=${ALPHAS:-"0.0154 1"}
 MAXD=${MAXD:-1500}
 O=$AOED_DATA_ROOT/files/lagr_oed
@@ -62,7 +63,9 @@ for w in $WHAT; do
     case $w in
       sweeps) D=$AOED_RESULTS/sweeps_a$a/runs; L=$AOED_RESULTS/sweeps_a$a/logs/perr; G=("$D/*/y/*.json");;
       mixed)  D=$AOED_RESULTS/mixed_obs_a$a;   L=$D/logs/perr;                      G=("$D/runs/*/*.json");;
-      *) echo "WHAT: sweeps | mixed"; exit 1;;
+      paired) D=$AOED_RESULTS/sweeps_paired_noise_a$a/runs; L=$AOED_RESULTS/sweeps_paired_noise_a$a/logs/perr
+              G=("$D/*/y/*.json"); [ -d "$D" ] || continue;;
+      *) echo "WHAT: sweeps | mixed | paired"; exit 1;;
     esac
     mkdir -p "$L"
     lists=$($NOMPI frontier/tools/perr_chunks.py --done "$D/param_errors*.json" --max-designs "$MAXD" \
