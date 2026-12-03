@@ -167,7 +167,12 @@ test `test_equal_weight_point_is_rescaled_objective`).  Conversely `max_{P_k} f 
 * **U(S) off the greedy path (D).**  Section 3 holds for every `S`, including prefixes of other designs,
   arbitrary sets and sets larger than `k`; `lagrangian/certify_udescent.py` searches for small `U(S)` by
   local moves (add / drop one sensor).
-* **Saturation.**  `OPT_k <= f(V)` for every monotone objective (`V` = all candidates).
+* **Saturation.**  `OPT_k <= f(V)` for every monotone objective (`V` = all candidates).  For standard A
+  with a velocity channel at every sensor, `f(V)` is evaluated by `lagrangian/stda_vel_full600.py` in the
+  Schur form of `VELOCITY_SCHUR.md` (`nt tr(G2) + tr(Kt^-1 Mt)`; explicit `Kt^-1` from AutInv
+  `form_K_inv_mp` of `make_schur_k.py`'s `K_schur.h5`).  Both `Kt` and `Mt` depend on the velocity noise
+  ratio: pass the same `--vel-noise-ratio` as the designs were certified with, and a `K_schur.h5` built
+  with that ratio (its attributes are checked).
 * **Curvature (a priori, D).**  Total curvature `c = 1 - min_i [f(V) - f(V \ i)] / f({i})`; greedy satisfies
   `f(S_greedy) >= (1 - e^{-c}) / c * OPT_k` (Conforti & Cornuejols 1984).  For D,
   `f(V) - f(V \ i) = -log det (K_V^{-1})_ii` (Schur complement), so `c` needs only the diagonal sensor
