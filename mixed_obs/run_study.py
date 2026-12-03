@@ -92,12 +92,17 @@ def main():
     def bfile(g, b):
         return f"{args.out}/{g}__{b}"
 
+    def done_on_disk(g, b):
+        # rank 0 decides for all ranks: another job sharing the group (--branches) may write the file between
+        # the checks of two ranks, and ranks that disagree would desynchronise the collective greedy calls
+        return comm.bcast(os.path.exists(bfile(g, b) + ".json") if rank == 0 else None, root=0)
+
     for grp in spec["groups"]:
         gname = grp["name"]
         if only and gname not in only:
             continue
-        branches = [b for b in grp["branches"] if not os.path.exists(bfile(gname, b["name"]) + ".json")
-                    and (only_br is None or b["name"] in only_br)]
+        branches = [b for b in grp["branches"] if (only_br is None or b["name"] in only_br)
+                    and not done_on_disk(gname, b["name"])]
         if not branches:
             log(f"group {gname}: all branches done")
             continue
@@ -140,7 +145,7 @@ def main():
         prefixes = grp.get("prefixes", [0, 1, 2, 5, 10, 20, 40, 80, 175])
         dirty = False
         for br in branches:
-            if os.path.exists(bfile(gname, br["name"]) + ".json"):  # finished meanwhile by another job
+            if done_on_disk(gname, br["name"]):  # finished meanwhile by another job
                 log(f"  branch {br['name']}: done by another job")
                 continue
             if dirty and snap is not None:
