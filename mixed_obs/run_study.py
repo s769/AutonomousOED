@@ -52,6 +52,8 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--s", type=float, default=1e4)
     ap.add_argument("--groups", default=None, help="comma list: run only these groups")
+    ap.add_argument("--branches", default=None, help="comma list: run only these branches of the groups (several "
+                    "jobs can then share one group; each rebuilds the forced phase)")
     ap.add_argument("--vel-noise-ratio", type=float, default=1.0,
                     help="velocity / pressure noise variance ratio alpha (whitened velocity rows; default 1)")
     ap.add_argument("--p-noisy", default=None,
@@ -85,6 +87,7 @@ def main():
     ops = base_ops
     log(f"setup {args.setup}: ops loaded on {size} ranks, nqt={ops.nqt}, K={ops.k_path}")
     only = set(args.groups.split(",")) if args.groups else None
+    only_br = set(args.branches.split(",")) if args.branches else None
 
     def bfile(g, b):
         return f"{args.out}/{g}__{b}"
@@ -93,7 +96,8 @@ def main():
         gname = grp["name"]
         if only and gname not in only:
             continue
-        branches = [b for b in grp["branches"] if not os.path.exists(bfile(gname, b["name"]) + ".json")]
+        branches = [b for b in grp["branches"] if not os.path.exists(bfile(gname, b["name"]) + ".json")
+                    and (only_br is None or b["name"] in only_br)]
         if not branches:
             log(f"group {gname}: all branches done")
             continue
@@ -134,9 +138,14 @@ def main():
         log(f"  forced phase {time.time() - t0:.0f}s, max diag mismatch {st.max_diag_mismatch:.2e}")
         snap = st.snapshot() if len(branches) > 1 else None
         prefixes = grp.get("prefixes", [0, 1, 2, 5, 10, 20, 40, 80, 175])
-        for bi, br in enumerate(branches):
-            if bi and snap is not None:
+        dirty = False
+        for br in branches:
+            if os.path.exists(bfile(gname, br["name"]) + ".json"):  # finished meanwhile by another job
+                log(f"  branch {br['name']}: done by another job")
+                continue
+            if dirty and snap is not None:
                 st.restore(snap)
+            dirty = True
             t0 = time.time()
             if "forced" in br:
                 seq = [int(c) for c in br["forced"] if int(c) not in set(forced)]

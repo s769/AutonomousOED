@@ -53,7 +53,8 @@ rs() {  # rs ALPHA SETUP NODES GROUPS
   mkdir -p "$M/logs"
   aoed_log "run_study alpha=$a $t on $nn nodes, groups $groups"
   aoed_srun "$nn" $AOED_PY mixed_obs/run_study.py --setup $t --spec "$M/specs/study_$t.json" --out "$M/runs/$t" \
-    --vel-noise-ratio $a ${groups:+--groups $groups} >> "$M/logs/study_${t}_${SLURM_JOB_ID}.log" 2>&1
+    --vel-noise-ratio $a ${groups:+--groups $groups} ${BRSEL:+--branches ${BRSEL//:/,}} \
+    >> "$M/logs/study_${t}_${SLURM_JOB_ID}.log" 2>&1
   aoed_log "  exit $?"
 }
 
@@ -70,6 +71,8 @@ if [ "$STAGE" = bases ]; then
   done
 fi
 
+# BRSEL=name:name restricts a pass to these branches (run_study.py --branches), e.g. to run the seven A_full600
+# branches of one setup as several jobs at once; every job rebuilds the forced phase.
 if [ "$STAGE" = a600 ]; then
   for a in $ALPHAS; do for t in $SETUPS; do rs $a $t "$NN" A_full600; done; done
 fi
