@@ -62,6 +62,15 @@ torch.set_grad_enabled(False)
 os.makedirs(args.out_dir, exist_ok=True)
 
 
+def dump_atomic(obj, path):
+    """Write JSON through a temporary file and a rename: with --shard designs the other tasks read every part
+    file (load) while its owner rewrites it after each k, and must never see a truncated one."""
+    tmp = f"{path}.tmp{os.getpid()}"
+    with open(tmp, "w") as f:
+        json.dump(obj, f)
+    os.replace(tmp, path)
+
+
 def parts(tag, obj):
     return sorted(glob.glob(f"{args.out_dir}/xeval_{tag}_{obj}.part*.json"))
 
@@ -149,7 +158,7 @@ combos = [(t, o) for t in args.tags for o in args.objectives]
 if args.merge:
     for tag, obj in combos:
         if parts(tag, obj):
-            json.dump(finish(load(tag, obj)), open(f"{args.out_dir}/xeval_{tag}_{obj}.json", "w"))
+            dump_atomic(finish(load(tag, obj)), f"{args.out_dir}/xeval_{tag}_{obj}.json")
             for f in parts(tag, obj):
                 os.remove(f)
             print("merged", tag, obj)
@@ -219,7 +228,7 @@ for ci, (tag, obj) in enumerate(combos):
                 v = float(state.value)
                 done[str(k)] = v
                 res["values"][name] = done
-                json.dump(res, open(out, "w"))
+                dump_atomic(res, out)
             log(f"  {name}: " + " ".join(f"k={k}: {done[str(k)]:.6g}" for k in todo))
         except torch.OutOfMemoryError:
             log(f"  {name}: out of GPU memory after k={pos}")
@@ -230,5 +239,5 @@ for ci, (tag, obj) in enumerate(combos):
             prob = None
             torch.cuda.empty_cache()
     if res["values"] or not by_design:
-        json.dump(finish(res), open(out, "w"))
+        dump_atomic(finish(res), out)
 log("done")
