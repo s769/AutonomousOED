@@ -11,6 +11,8 @@
 #   sbatch frontier/03_mixed.sbatch             STAGE=bases: 175-sensor bases (adhoc, doptimal, aqoi, + qoi,
 #                                               aoptimal designs; goal-D rule for every base) and B_full600
 #                                               (velocity at all 600, pressure subset to n = 600, 3 random orders)
+#   sbatch --export=ALL,ALPHAS=1,SETUPS=lag_nt420,GSEL=A frontier/03_mixed.sbatch   one alpha, setup and part of the
+#                                               bases only (GSEL=A | B | B600): separate jobs side by side
 #   sbatch -N 16 --export=ALL,STAGE=a600 frontier/03_mixed.sbatch   A_full600 (pressure at all 600, velocity
 #                                               subset to n = 600): W is (1200 x 420)^2 x 8 B = 2.0 TB at the end,
 #                                               ~16 GB per GCD on 16 nodes
@@ -52,11 +54,14 @@ rs() {  # rs ALPHA SETUP NODES GROUPS
 }
 
 if [ "$STAGE" = bases ]; then
+  # GSEL=A | B | B600 restricts the pass to the A_* groups, the B_* groups without B_full600, or B_full600, so that
+  # one setup can run as three jobs side by side (the branch files are per group; never two jobs on the same part)
+  case ${GSEL:-all} in A) gsel='^A_';; B) gsel='^B_(?!full600)';; B600) gsel='^B_full600';; *) gsel='.';; esac
   for a in $ALPHAS; do
     for t in $SETUPS; do
-      g=$(python -c "import json,sys; print(','.join(x['name'] for x in json.load(open(sys.argv[1]))['groups'] if x['name'] != 'A_full600'))" \
-          "$AOED_RESULTS/mixed_obs_a$a/specs/study_$t.json")
-      rs $a $t "$NN" "$g"
+      g=$(python -c "import json,re,sys; print(','.join(x['name'] for x in json.load(open(sys.argv[1]))['groups'] if x['name'] != 'A_full600' and re.search(sys.argv[2], x['name'])))" \
+          "$AOED_RESULTS/mixed_obs_a$a/specs/study_$t.json" "$gsel")
+      [ -n "$g" ] && rs $a $t "$NN" "$g"
     done
   done
 fi
