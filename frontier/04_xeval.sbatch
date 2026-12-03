@@ -32,6 +32,13 @@ OBJS="doptimal qoi aqoi aoptimal adisp ahist"
 EXTRA=()
 for f in "$O"/designs/*_VP_vnr*.txt; do EXTRA+=(--design "$(basename "$f" .txt)=$f"); done
 for f in "$O"/alpha0154/designs/*_VP.txt; do EXTRA+=(--design "a0154_$(basename "$f" .txt)=$f"); done
+# designs selected on Frontier: the finished study 6 selections and the fp64 re-selections of study 1 (f64_ prefix)
+for f in "$AOED_RESULTS"/disp_goal/designs/*.txt; do
+  [ -s "$f" ] && [ "$(grep -vc '^#' "$f")" -ge 175 ] && EXTRA+=(--design "$(basename "$f" .txt)=$f")
+done
+for f in "$AOED_RESULTS"/fp64_reselect/compare/*_fp64.txt; do
+  [ -s "$f" ] && EXTRA+=(--design "f64_$(basename "$f" _fp64.txt)=$f")
+done
 KS=$(seq -s ' ' 1 175)
 args=(--designs-dir "$O/designs" --out-dir "$X" --ks $KS --tags $TAGS --objectives $OBJS --vel-noise-ratio "$ALPHA"
       "${EXTRA[@]}")
