@@ -26,6 +26,10 @@ u < T ("win") and u >= T ("fc", the forecast part; QoI index = q * 420 + u):
 Output: DIR/results_g<group>.jsonl (one line per design; finished designs are skipped on restart),
 DIR/y/<name>.json + .npz (param_error.py branch format) for designs with "solve", and
 DIR/q/<name>.npz (q_map (nqt, 2), post_var (nqt,), prior_var (nqt,)) for "keep_q".
+
+Data columns: "noisy", "clean" (the standard files, or --p-noisy / --v-noisy); with --noise-draws an ensemble of
+noise realisations noisy_000 .. noisy_<n-1>, clean (and with --orig the two-column noisy data as "orig"), sharing
+one factorization per design; every per-column quantity (qerr_<col>, y columns) follows that order.
 """
 import argparse
 import glob
@@ -118,6 +122,7 @@ def evaluate(ops, design, comm=None, device="cpu", nt=None, base=None, log=None)
     res = {"seconds": time.time() - t0, "max_diag_mismatch": st.max_diag_mismatch, "records": recs}
     ys, extra = {}, {}
     if solve_at:
+        t1 = time.time()
         ys = st.solve_prefixes(solve_at)
         chk = {}
         for kp, y in ys.items():
@@ -126,6 +131,7 @@ def evaluate(ops, design, comm=None, device="cpu", nt=None, base=None, log=None)
             if hasattr(ops, "y_velocity"):
                 extra[kp] = ops.y_velocity(st.picks[:kp], y)
         res["qerr_from_y"] = chk
+        res["seconds_solve"] = time.time() - t1
     qd = None
     if design.get("keep_q") and st.need_q:
         qd = dict(q_map=st.q_acc.cpu().numpy(), post_var=torch.diagonal(st.Gpost).cpu().numpy() * 1.0,
@@ -134,8 +140,9 @@ def evaluate(ops, design, comm=None, device="cpu", nt=None, base=None, log=None)
     return res, ys, extra, qd
 
 
-def write_y(out, setup, nt, pressure, design, ys, extra, vel_noise_ratio=1.0):
-    """param_error.py branch format: <name>.json (setup, group, branch, nt, n_forced) + .npz."""
+def write_y(out, setup, nt, pressure, design, ys, extra, vel_noise_ratio=1.0, rhs_names=None):
+    """param_error.py branch format: <name>.json (setup, group, branch, nt, n_forced[, rhs_names]) + .npz.
+    rhs_names (the data columns of y) is written only when it is not the default ("noisy", "clean")."""
     os.makedirs(f"{out}/y", exist_ok=True)
     stem = f"{out}/y/{design['name']}"
     arrs = {f"y_{kp}": y for kp, y in ys.items()}
@@ -146,6 +153,8 @@ def write_y(out, setup, nt, pressure, design, ys, extra, vel_noise_ratio=1.0):
              prefixes=np.array(sorted(ys), dtype=np.int64), **arrs)
     js = {"setup": setup, "group": design.get("group", "eval"), "branch": {"name": design["name"]}, "nt": nt,
           "pressure": pressure, "n_forced": 0, "vel_noise_ratio": vel_noise_ratio}
+    if rhs_names is not None and list(rhs_names) != ["noisy", "clean"]:
+        js["rhs_names"] = list(rhs_names)
     json.dump(js, open(stem + ".json.tmp", "w"))
     os.replace(stem + ".json.tmp", stem + ".json")
 
@@ -179,8 +188,20 @@ def main():
                     help="noisy pressure data file instead of the standard one; {p} is replaced by eul / lag")
     ap.add_argument("--v-noisy", default=None,
                     help="noisy velocity data file instead of the one matching alpha; {p} is replaced by eul / lag")
+    ap.add_argument("--noise-draws", default=None,
+                    help="directory of noise draws (frontier/tools/make_noise_draws.py): data columns noisy_000 .. "
+                         "noisy_<n-1> (clean data + draw i, the same draw for Eulerian and Lagrangian pressure), clean")
+    ap.add_argument("--n-draws", type=int, default=None, help="with --noise-draws: the first n draws (default all)")
+    ap.add_argument("--orig", action="store_true",
+                    help="with --noise-draws: add the noisy files of the two-column mode (standard files or "
+                         "--p-noisy / --v-noisy) as a last column 'orig'")
     ap.add_argument("--no_mpi", action="store_true")
     args = ap.parse_args()
+    noise = None
+    if args.noise_draws:
+        noise = dict(dir=os.path.abspath(args.noise_draws), n=args.n_draws, orig=args.orig)
+    elif args.n_draws is not None or args.orig:
+        ap.error("--n-draws / --orig need --noise-draws")
     if args.no_mpi:
         world = bg.SerialComm()
     else:
@@ -247,7 +268,8 @@ def main():
             pressure, ntag = d["setup"].split("_")
             base = co.CascadiaOps(pressure, int(ntag[2:]), s=s, device=dev, vel_noise_ratio=args.vel_noise_ratio,
                                    p_noisy=(args.p_noisy.format(p=pressure) if args.p_noisy else None),
-                                   vel_noisy=(args.v_noisy.format(p=pressure) if args.v_noisy else None))
+                                   vel_noisy=(args.v_noisy.format(p=pressure) if args.v_noisy else None),
+                                   noise=noise)
             cur = d["setup"]
             log(f"setup {cur} loaded")
         pressure, ntag = cur.split("_")
@@ -262,19 +284,21 @@ def main():
         if lr == 0:
             row = {"name": d["name"], "group": d.get("group"), "setup": cur, "nt": nt, "pressure": pressure, "s": s,
                    "vel_noise_ratio": args.vel_noise_ratio,
-                   **({"data": base.files["data"]} if (args.p_noisy or args.v_noisy) else {}),
+                   **({"data": base.files["data"]} if (args.p_noisy or args.v_noisy or noise) else {}),
+                   **({"rhs_names": base.rhs_names} if noise else {}),
                    "n_channels": len(d["seq"]), "vcond": len(d.get("vcond") or []), "meta": d.get("meta", {}), **res}
             if ys:
-                write_y(args.out, cur, nt, pressure, d, ys, extra, args.vel_noise_ratio)
+                write_y(args.out, cur, nt, pressure, d, ys, extra, args.vel_noise_ratio, base.rhs_names)
             if qd is not None:
                 os.makedirs(f"{args.out}/q", exist_ok=True)
                 np.savez(f"{args.out}/q/{d['name']}.npz", **qd)
             with open(res_path, "a") as f:
                 f.write(json.dumps(row) + "\n")
             last = res["records"][-1] if res["records"] else {}
+            n0 = base.rhs_names[0]
             log(f"  [{i + 1}/{len(mine)}] {d['name']}: {len(d['seq'])} ch, {res['seconds']:.1f}s, "
                 f"D={last.get('doptimal', float('nan')):.6g} qvar={last.get('qvar', float('nan')):.5f} "
-                f"qerr={last.get('qerr_noisy', float('nan')):.4f}/{last.get('qerr_clean', float('nan')):.4f}")
+                f"qerr={last.get('qerr_' + n0, float('nan')):.4f}/{last.get('qerr_clean', float('nan')):.4f}")
         if dev.type == "cuda":
             torch.cuda.empty_cache()
     log(f"group done ({nfail} failed)")

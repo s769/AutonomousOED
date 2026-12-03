@@ -239,7 +239,46 @@ def cascadia_paths(pressure):
     return dict(K=kdir + "/K_prior_4.h5", p_noisy=MAIN + "/Fm_true_600_sensors_noisy.h5", p_clean=MAIN + "/Fm_true.h5")
 
 
+VEL_CLEAN = MAIN + "/aug_obs_vec.h5"
 VEL_NOISY = {0.0154: OUT + "/vel_noise/data/aug_obs_vec_noisy_{p}_a0.0154.h5"}
+
+
+# ---------------------------------------------------------------------------------------------
+# noise-realisation ensembles (frontier/tools/make_noise_draws.py writes the draws)
+# ---------------------------------------------------------------------------------------------
+NOISE_P, NOISE_V, NOISE_META = "noise_p.npy", "noise_v.npy", "draws.json"
+
+
+def ensemble_rhs_names(n_draws, orig=False):
+    """Column names of an ensemble provider: noisy_000 .. noisy_<n-1>, clean[, orig]."""
+    return [f"noisy_{i:03d}" for i in range(int(n_draws))] + ["clean"] + (["orig"] if orig else [])
+
+
+def load_noise_draws(ddir, n_draws=None):
+    """(e_p (n, 600 * 420), e_v (n, 600 * 420), meta) of the first n draws (memory-mapped, fp64).
+    e_p is added to the clean Eulerian and to the clean Lagrangian pressure (paired), e_v to the clean velocity."""
+    import json
+
+    meta = json.load(open(f"{ddir}/{NOISE_META}"))
+    ep = np.load(f"{ddir}/{NOISE_P}", mmap_mode="r")
+    ev = np.load(f"{ddir}/{NOISE_V}", mmap_mode="r")
+    n = ep.shape[0] if n_draws is None else int(n_draws)
+    assert ep.shape == ev.shape and ep.shape[1] == 600 * NT_FULL and ep.dtype == np.float64, (ep.shape, ev.shape)
+    assert 0 < n <= ep.shape[0], f"{n} draws asked, {ep.shape[0]} in {ddir}"
+    return ep[:n], ev[:n], meta
+
+
+def ensemble_data(clean, e, orig=None):
+    """(600 * 420, ncol) fp64 columns [clean + e_0, ..., clean + e_{n-1}, clean(, orig)] (vector layout of the
+    data files: sensor-major, 420 steps)."""
+    n = e.shape[0]
+    out = np.empty((clean.size, n + 1 + (orig is not None)), dtype=np.float64)
+    for i in range(n):
+        out[:, i] = clean + e[i]
+    out[:, n] = clean
+    if orig is not None:
+        out[:, n + 1] = orig
+    return out
 
 
 def velocity_noisy_path(pressure, alpha):
@@ -258,10 +297,14 @@ class CascadiaOps(StructuredOps):
     pressure K = K_prior_4[_lagrangian].h5 (sensor-major, 420 steps), B = GFqs_prior_4.h5 (QoI-major,
     Eulerian; the Lagrangian correction is subtracted), Gq = Kq_prior_4.h5; the window ``nt`` keeps the
     leading nt steps of every observation block.  Data: the existing noisy (1 % l2) and clean
-    vectors used by the AutInv design inversions."""
+    vectors used by the AutInv design inversions (columns "noisy", "clean").
+
+    noise = dict(dir=<draws directory>, n=<number of draws or None: all>, orig=<bool>): an ensemble of noise
+    realisations instead (columns ensemble_rhs_names(n, orig): clean + draw i for i < n, the clean data, and
+    with orig the noisy files of the two-column mode, i.e. p_noisy / vel_noisy, as an extra column)."""
 
     def __init__(self, pressure, nt, s=1e4, device="cpu", need_q=True, threads=16, vel_noise_ratio=1.0,
-                 vel_noisy=None, p_noisy=None):
+                 vel_noisy=None, p_noisy=None, noise=None):
         import h5py
 
         self.pressure = pressure
@@ -289,12 +332,28 @@ class CascadiaOps(StructuredOps):
         P = cascadia_paths(pressure)
         if p_noisy:  # another noise realisation of the pressure data (e.g. the paired-noise study)
             P["p_noisy"] = p_noisy
-        dp = np.stack([_read_vec(P["p_noisy"]), _read_vec(P["p_clean"])], axis=-1).reshape(n, NT_FULL, 2)
         vel_noisy = vel_noisy or velocity_noisy_path(pressure, vel_noise_ratio)
-        dv = np.stack([_read_vec(vel_noisy), _read_vec(MAIN + "/aug_obs_vec.h5")], axis=-1).reshape(n, NT_FULL, 2)
+        if noise is None:
+            names = ("noisy", "clean")
+            dp = np.stack([_read_vec(P["p_noisy"]), _read_vec(P["p_clean"])], axis=-1).reshape(n, NT_FULL, 2)
+            dv = np.stack([_read_vec(vel_noisy), _read_vec(VEL_CLEAN)], axis=-1).reshape(n, NT_FULL, 2)
+        else:
+            orig = bool(noise.get("orig"))
+            ep, ev, nmeta = load_noise_draws(noise["dir"], noise.get("n"))
+            names = ensemble_rhs_names(ep.shape[0], orig)
+            dp = ensemble_data(_read_vec(P["p_clean"]), ep, _read_vec(P["p_noisy"]) if orig else None)
+            dv = ensemble_data(_read_vec(VEL_CLEAN), ev, _read_vec(vel_noisy) if orig else None)
+            dp, dv = dp.reshape(n, NT_FULL, -1), dv.reshape(n, NT_FULL, -1)
+            del ep, ev
         super().__init__(n, nt, s, a, gamma, aq=aq, Gq=Gq, data_p=dp, data_v=dv, q_true=q_true, device=device,
-                         vel_noise_ratio=vel_noise_ratio)
+                         vel_noise_ratio=vel_noise_ratio, rhs_names=names)
         P["v_noisy"] = vel_noisy
+        if noise is not None:
+            P["noise_draws"] = dict(dir=noise["dir"], n=len(names) - 1 - int(bool(noise.get("orig"))),
+                                    base_seed=nmeta.get("base_seed"), orig=bool(noise.get("orig")))
+            if not noise.get("orig"):
+                P.pop("p_noisy")
+                P.pop("v_noisy")
         self.k_path = P["K"]
         self.k_off, attrs, size = _flat_offset(self.k_path)
         assert int(attrs["n_obs"]) == n and int(attrs["obs_steps"]) == NT_FULL and int(attrs["noise_added"]) == 0
