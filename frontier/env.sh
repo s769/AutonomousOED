@@ -50,6 +50,10 @@ export OMP_NUM_THREADS=${OMP_NUM_THREADS:-7}
 # no core files: jobs run from the repository (home directory, small quota); a GPU fault writes several GB
 ulimit -c 0 2>/dev/null || true
 export AOED_IO_THREADS=${AOED_IO_THREADS:-16}   # preads in flight per rank on the flat K (Perlmutter: 48 at 32 cores/rank)
+# Orion keeps large files on its disk tier: the scattered small preads of mixed_obs/channel_ops.py stall under
+# Lustre readahead (measured: 2 to 15 s per block row; 0.2 s with these two settings)
+export AOED_FADV_RANDOM=${AOED_FADV_RANDOM:-1}     # no kernel readahead on the flat K / B descriptors
+export AOED_MAX_GAP=${AOED_MAX_GAP:-16}            # sensors closer than this share one pread (code default 4)
 export PMI_MMAP_SYNC_WAIT_TIME=${PMI_MMAP_SYNC_WAIT_TIME:-900}
 
 # --- launch helpers ---------------------------------------------------------------------------------------

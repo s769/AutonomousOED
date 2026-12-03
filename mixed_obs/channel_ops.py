@@ -200,6 +200,15 @@ def _flat_offset(path, dset="mat"):
         return int(d.id.get_offset()), dict(d.attrs), d.shape[0]
 
 
+def _open_ro(path):
+    """Open for the scattered preads below.  AOED_FADV_RANDOM=1 turns kernel readahead off for the descriptor:
+    on a disk-backed Lustre (OLCF Orion) readahead on the strided small reads stalls for seconds at a time."""
+    fd = os.open(path, os.O_RDONLY)
+    if os.environ.get("AOED_FADV_RANDOM", "0") == "1" and hasattr(os, "posix_fadvise"):
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_RANDOM)
+    return fd
+
+
 def _pread(fd, nbytes, off):
     buf = bytearray(nbytes)
     mv = memoryview(buf)
@@ -287,12 +296,12 @@ class CascadiaOps(StructuredOps):
         self.k_off, attrs, size = _flat_offset(self.k_path)
         assert int(attrs["n_obs"]) == n and int(attrs["obs_steps"]) == NT_FULL and int(attrs["noise_added"]) == 0
         self.N = n * NT_FULL
-        self.kfd = os.open(self.k_path, os.O_RDONLY)
+        self.kfd = _open_ro(self.k_path)
         if need_q:
             self.b_path = FILES + "/GFqs_prior_4.h5"
             self.b_off, battrs, bsize = _flat_offset(self.b_path)
             assert bsize == self.N * self.nqt, (bsize, self.N, self.nqt)
-            self.bfd = os.open(self.b_path, os.O_RDONLY)
+            self.bfd = _open_ro(self.b_path)
             self.aq_np = aq
         # many small preads per block row: the read latency, not the bandwidth, sets the pace
         self.pool = ThreadPoolExecutor(int(os.environ.get("AOED_IO_THREADS", threads)))
