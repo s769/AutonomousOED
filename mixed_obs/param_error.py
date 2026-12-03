@@ -58,8 +58,9 @@ def tree_file(i, nm):
     raise FileNotFoundError(f"tree vector {i}")
 
 
-def load_configs(paths, only_prefixes=None):
-    """Every prefix of every branch file -> dict(name, lag, nt, P channels, V channels, y)."""
+def load_configs(paths, only_prefixes=None, names_only=False):
+    """Every prefix of every branch file -> dict(name, lag, nt, P channels, V channels, y).
+    names_only: dict(name, path) without reading the solutions (frontier/tools/perr_chunks.py)."""
     cfgs, seen = [], set()
     for p in paths:
         js = json.load(open(p))
@@ -73,18 +74,21 @@ def load_configs(paths, only_prefixes=None):
             rel = kp - int(js["n_forced"])
             if only_prefixes is not None and rel not in only_prefixes:
                 continue
-            y = z[f"y_{kp}"].reshape(kp, nt, -1)
-            ch = picks[:kp]
-            if f"extra_channels_{kp}" in z.files:  # velocity rows eliminated analytically
-                ex = z[f"extra_channels_{kp}"]
-                y = np.concatenate([y, z[f"y_extra_{kp}"].reshape(len(ex), nt, -1)])
-                ch = np.concatenate([ch, ex])
             name = f"{js['setup']}/{js['group']}/{js['branch']['name']}/{kp}"
             if rel == 0 and int(js["n_forced"]) > 0:  # the group's forced prefix: same for every branch
                 name = f"{js['setup']}/{js['group']}/forced/{kp}"
                 if name in seen:
                     continue
             seen.add(name)
+            if names_only:
+                cfgs.append(dict(name=name, path=p))
+                continue
+            y = z[f"y_{kp}"].reshape(kp, nt, -1)
+            ch = picks[:kp]
+            if f"extra_channels_{kp}" in z.files:  # velocity rows eliminated analytically
+                ex = z[f"extra_channels_{kp}"]
+                y = np.concatenate([y, z[f"y_extra_{kp}"].reshape(len(ex), nt, -1)])
+                ch = np.concatenate([ch, ex])
             cfgs.append(dict(name=name, setup=js["setup"], lag=js["pressure"] == "lag", nt=nt, channels=ch, y=y,
                              vw=float(js.get("vel_noise_ratio", 1.0)) ** -0.5))
     return cfgs
@@ -246,7 +250,9 @@ def main():
                         "m_rel_err_clean": float(np.sqrt(es[2 * a + 1] / n2[1]))}
         meta = {"n_nodes_used": nm_use, "n_param": nm, "s": s, "branch_files": paths, "seconds": time.time() - t00,
                 "tree": TREE, "note": "time-integrated = cumulative trapezoid in time, l2 over all steps x nodes"}
-        json.dump({"meta": meta, "errors": res}, open(args.out, "w"), indent=1)
+        with open(args.out + ".tmp", "w") as fh:  # the collectors read every param_errors*.json: never a partial file
+            json.dump({"meta": meta, "errors": res}, fh, indent=1)
+        os.replace(args.out + ".tmp", args.out)
         log(f"wrote {args.out}")
 
 
