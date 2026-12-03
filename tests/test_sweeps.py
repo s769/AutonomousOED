@@ -1,6 +1,7 @@
 """mixed_obs sweep tooling: coalesced K / B reads, the fixed-design evaluator (eval_sets.py) against
 dense fp64 brute force (values, realised QoI errors, window / forecast split, K^-1 d, velocity
 elimination), and the design lists of sweep_specs.py (random subsets, loss draws, orders)."""
+import glob
 import os
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -351,3 +352,146 @@ def test_collect_percentile_and_dedupe(tmp_path):
     p.write_text('{"name": "a", "v": 1}\n{"name": "b", "v": 2}\n{"name": "a", "v": 3}\n{"name": "c", "v"\n')
     rows = sc.read_jsonl([str(p)])
     assert set(rows) == {"a", "b"} and rows["a"]["v"] == 1
+
+
+# ---------------------------------------------------------------------------------------------
+def write_manifest(tmp_path, designs_dir, entries):
+    out = []
+    for name, obj, setup, vel, alpha, differs, seq in entries:
+        f = tmp_path / f"{name}.txt"
+        np.savetxt(f, np.stack([seq, np.arange(len(seq))], 1), fmt="%d", header="fp64 re-selection")
+        stored = f"{obj}_{setup}" + ("_VP" if vel == "paired" else "")
+        out.append({"name": name, "stored": stored, "file": str(f), "setup": setup, "objective": obj, "velocity": vel,
+                    "alpha": alpha, "differs": differs, "first_diff_k": 3 if differs else None, "k_storage": 7,
+                    "route": "test", "machine": "test"})
+    p = tmp_path / "manifest.json"
+    p.write_text(__import__("json").dumps(out))
+    return str(p)
+
+
+def test_fp64_additions(tmp_path, designs_dir):
+    """The fp64 additions use the stored designs' rules (draw positions, top-r, prefixes, PV pairs); entries that
+    do not differ, alpha = 0.0154 paired re-selections and non-sweep objectives are skipped."""
+    rng = np.random.default_rng(7)
+    sP, sV = rng.choice(600, 175, replace=False).tolist(), rng.choice(600, 175, replace=False).tolist()
+    man = write_manifest(tmp_path, designs_dir, [
+        ("f64_qoi_eul_nt420", "qoi", "eul_nt420", "none", None, True, sP),
+        ("f64_qoi_lag_nt256_VP", "qoi", "lag_nt256", "paired", 1, True, sV),
+        ("f64_qoi_lag_nt256_VP_vnr0.0154", "qoi", "lag_nt256", "paired", 0.0154, True, sV),
+        ("f64_aqoi_eul_nt256", "aqoi", "eul_nt256", "none", None, False, sP),
+        ("f64_adisp_eul_nt420", "adisp", "eul_nt420", "none", None, True, sP)])
+    used, skipped = ss.fp64_entries(man)
+    assert [e["name"] for e in used] == ["f64_qoi_eul_nt420", "f64_qoi_lag_nt256_VP"]
+    assert len(skipped) == 3 and used[0]["seq"] == sP and used[1]["tag"] == "lag_nt256_VP"
+    # error vs k: same prefixes as the stored design's k_design
+    kd = ss.fp64_k_designs("eul_nt420", used)
+    ref = ss.k_design("x", "eul_nt420", sP, {})
+    assert len(kd) == 1 and kd[0]["name"] == "k_f64_qoi_eul_nt420" and kd[0]["seq"] == sP
+    assert kd[0]["record"] == ref["record"] == "all" and kd[0]["solve"] == ss.KS
+    assert kd[0]["meta"]["precision"] == "fp64" and kd[0]["meta"]["objective"] == "qoi"
+    kv = ss.fp64_k_designs("lag_nt256_VP", used)[0]
+    assert kv["seq"][:2] == [sV[0], 600 + sV[0]] and kv["solve"] == [2 * k for k in ss.KS]
+    # sensor loss: the stored base's rule applied to the fp64 base; with the stored sequence it gives the stored designs
+    draws = ss.loss_draws()
+    stored = {d["name"]: d for d in ss.loss_designs("eul_nt420", designs_dir, draws, ("qoi",))}
+    same = [dict(used[0], seq=ss.order("qoi_eul_nt420", designs_dir))]
+    for d in ss.fp64_loss_designs("eul_nt420", same, draws):
+        s = stored[d["name"].replace("_f64_qoi_", "_qoi_")]
+        assert d["seq"] == s["seq"] and d.get("record") == s.get("record") and d["meta"]["base"] == "qoi"
+    lp = {d["name"]: d for d in ss.fp64_loss_designs("eul_nt420", used, draws)}
+    assert len(lp) == 1 + 4 * ss.N_DRAWS + 1
+    lost = set(np.sort(sP)[draws[20][4]].tolist())
+    assert lp["l_eul_nt420_f64_qoi_rand_r20_04"]["seq"] == [c for c in sP if c not in lost]
+    assert lp["l_eul_nt420_f64_qoi_top"]["seq"] == sP[::-1]
+    lv = {d["name"]: d for d in ss.fp64_loss_designs("lag_nt256_VP", used, draws)}
+    assert len(lv) == 1 + 2 * 4 * ss.N_DRAWS + 2 * 4 and lv["l_lag_nt256_VP_f64_qoi_top_r5"]["seq"] == sV[5:]
+    # window: P network for the pressure-only re-selection, PV network for the paired one
+    we = {d["name"]: d for d in ss.fp64_window_designs("eul", used)}
+    wl = {d["name"]: d for d in ss.fp64_window_designs("lag", used)}
+    assert len(we) == len(wl) == len(ss.WINDOWS)
+    d = we["w_eul_T90_P_f64_qoi420"]
+    assert d["seq"] == sP and d["setup"] == "eul_nt90" and d["meta"]["network"] == "qoi420" and d["keep_q"]
+    assert wl["w_lag_T300_PV_f64_qoi256"]["vcond"] == sorted(sV)
+    # prep: all designs at alpha 0.0154; velocity only (the others seeded) elsewhere; a changed file is refused
+    out = str(tmp_path / "s2")
+    ss.main_fp64(out, man, ss.OBJS, False)
+    import json
+
+    bk = json.load(open(f"{out}/specs/fp64_designs.json"))
+    assert bk["used"][0]["n_designs"] == {"window": 11, "error_vs_k": 1, "loss": 82}
+    n = sum(len(json.load(open(p))["designs"]) for p in glob.glob(f"{out}/specs/*.json") if "fp64_designs" not in p)
+    assert n == 11 + 1 + 82 + 11 + 1 + 169
+    out1 = str(tmp_path / "s2a1")
+    ss.main_fp64(out1, man, ss.OBJS, True)
+    n1 = sum(len(json.load(open(p))["designs"]) for p in glob.glob(f"{out1}/specs/*.json") if "fp64_designs" not in p)
+    assert n1 == 11 + 1 + 169 and len(open(f"{out1}/specs/seeded_names.txt").read().split()) == 11 + 1 + 82
+    ss.main_fp64(out, man, ss.OBJS, False)  # unchanged manifest: fine
+    lines = open(used[0]["file"]).read().splitlines()
+    open(used[0]["file"], "w").write("\n".join(lines[:1] + lines[2:3] + lines[1:2] + lines[3:]) + "\n")
+    with pytest.raises(SystemExit):  # same sensors, other order
+        ss.main_fp64(out, man, ss.OBJS, False)
+    with open(used[0]["file"], "a") as fh:
+        fh.write("1 1\n")
+    with pytest.raises(SystemExit):  # no longer a valid design, still refused
+        ss.main_fp64(out, man, ss.OBJS, False)
+
+
+def test_collect_merges_fp64_rows(tmp_path):
+    """Round-1 rows unchanged next to the fp64 rows; loss deltas against the matching base; alpha column."""
+    import json
+
+    import sweep_collect as sc
+
+    def rec(k, v):
+        return {"k_channels": k, "doptimal": v, "aqoi": v, "qoi": v, "qvar": 1 - v / 1e3, "qerr_noisy": v,
+                "qerr_clean": v}
+
+    B, D = tmp_path / "sweeps_a1", tmp_path / "sweeps2_a1"
+    rows1 = [{"name": "l_lag_nt256_VP_qoi_r0", "vel_noise_ratio": 1.0, "records": [rec(350, 10.0)],
+              "meta": {"study": "loss", "tag": "lag_nt256_VP", "base": "qoi", "kind": "none", "r": 0}},
+             {"name": "l_lag_nt256_VP_qoi_rand_r5_00", "vel_noise_ratio": 1.0, "records": [rec(340, 8.0)],
+              "meta": {"study": "loss", "tag": "lag_nt256_VP", "base": "qoi", "kind": "random", "r": 5, "draw": 0}}]
+    fp = {"precision": "fp64", "design": "f64_qoi_lag_nt256_VP", "k_storage": 7, "first_diff_k": 3}
+    rows2 = [{"name": "l_lag_nt256_VP_f64_qoi_r0", "vel_noise_ratio": 1.0, "records": [rec(350, 20.0)],
+              "meta": {"study": "loss", "tag": "lag_nt256_VP", "base": "qoi", "kind": "none", "r": 0, **fp}},
+             {"name": "l_lag_nt256_VP_f64_qoi_rand_r5_00", "vel_noise_ratio": 1.0, "records": [rec(340, 19.0)],
+              "meta": {"study": "loss", "tag": "lag_nt256_VP", "base": "qoi", "kind": "random", "r": 5, "draw": 0, **fp}}]
+    for d, rows in ((B, rows1), (D, rows2)):
+        (d / "runs" / "loss").mkdir(parents=True)
+        (d / "runs" / "loss" / "results_g0.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    res = sc.read_jsonl([str(B / "runs/loss/results_g0.jsonl"), str(D / "runs/loss/results_g0.jsonl")])
+    L = {(r["precision"], r["kind"]): r for r in sc.loss_rows(res)}
+    assert L[("fp32-selected", "random")]["d_doptimal"] == -2.0 and L[("fp64", "random")]["d_doptimal"] == -1.0
+    assert L[("fp64", "random")]["k_storage"] == 7 and L[("fp32-selected", "random")]["vel_noise_ratio"] == 1.0
+    assert sc.infer_alpha(str(D), res) == 1.0
+    assert sc.labelled([L[("fp64", "none")]], "base")[0]["base"] == "f64_qoi"
+    assert sc.ordered({"qoi", "f64_qoi", "adhoc175", "zz"}, ["adhoc175", "qoi"]) == ["adhoc175", "qoi", "f64_qoi", "zz"]
+    lines = sc.validation_lines([], [], [], "no reference available: test")
+    assert lines[0].startswith("* no reference") and all("nan" not in x for x in lines)
+
+
+def test_seed_results_refresh(tmp_path):
+    """seed_results.py sweeps --pressure-only --suffix --refresh: pressure-only rows and errors, re-copied when the
+    source grows; the default (no --refresh) never rewrites."""
+    import importlib.util
+    import json
+
+    spec = importlib.util.spec_from_file_location("seed_results", os.path.join(ROOT, "frontier/tools/seed_results.py"))
+    sr = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sr)
+    src, dst = tmp_path / "s2_a0.0154", tmp_path / "s2_a1"
+    (src / "runs" / "k").mkdir(parents=True)
+    f = src / "runs" / "k" / "results_g0_1.jsonl"
+    f.write_text('{"name": "k_f64_qoi_eul_nt420"}\n{"name": "k_f64_qoi_lag_nt256_VP"}\n')
+    (src / "runs" / "param_errors_f1_000.json").write_text(json.dumps({"errors": {
+        "eul_nt420/error_vs_k/k_f64_qoi_eul_nt420/175": 1, "lag_nt256/error_vs_k/k_f64_qoi_lag_nt256_VP/350": 2}}))
+    sr.sweeps(str(src), str(dst), True, "_a0.0154", True)
+    out = dst / "runs" / "k" / "results_g0_1_a0.0154.jsonl"
+    assert out.read_text() == '{"name": "k_f64_qoi_eul_nt420"}\n'
+    pe = json.load(open(dst / "runs" / "param_errors_a0.0154_pressure_only.json"))["errors"]
+    assert list(pe) == ["eul_nt420/error_vs_k/k_f64_qoi_eul_nt420/175"]
+    f.write_text(f.read_text() + '{"name": "w_eul_T30_P_f64_qoi420"}\n')
+    sr.sweeps(str(src), str(dst), True, "_a0.0154", False)
+    assert out.read_text().count("\n") == 1  # without --refresh: never rewritten
+    sr.sweeps(str(src), str(dst), True, "_a0.0154", True)
+    assert out.read_text().count("\n") == 2

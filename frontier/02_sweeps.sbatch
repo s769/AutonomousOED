@@ -114,7 +114,7 @@ fi
 
 if [ "$STAGE" = collect ]; then
   for a in $ALPHAS; do
-    $NOMPI mixed_obs/sweep_collect.py --dir "$AOED_RESULTS/sweeps_a$a" || aoed_log "collect alpha=$a failed"
+    $NOMPI mixed_obs/sweep_collect.py --dir "$AOED_RESULTS/sweeps_a$a" --alpha "$a" || aoed_log "collect alpha=$a failed"
   done
 fi
 aoed_log "STAGE $STAGE finished"

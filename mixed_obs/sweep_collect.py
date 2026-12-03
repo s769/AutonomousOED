@@ -1,12 +1,22 @@
 #!/usr/bin/env python
 """Tables, plot-ready JSON and summary of the four sweep studies (sweep_specs.py / eval_sets.py).
 
-    python sweep_collect.py --dir O/sweeps
+    python sweep_collect.py --dir O/sweeps [--alpha A]
+    python sweep_collect.py --dir RESULTS/sweeps2_a<A> --base-dir RESULTS/sweeps_a<A>   (round 2: fp64 additions)
 
 Reads DIR/runs/<study>/results_g*.jsonl (eval_sets.py), DIR/runs/param_errors_*.json (param_error.py),
-DIR/runs/continue/<tag>/*.json (run_study.py) and the reference tables O/inversions/{results,
-all600_results,uq_results}.csv and O/vel_noise/inversions.csv; writes DIR/{window_sweep,error_vs_k,
-random_designs,sensor_loss}.csv, DIR/sweeps_plot.json and DIR/summary.md.
+DIR/runs/continue/<tag>/*.json (run_study.py) and the reference inversions; writes DIR/{window_sweep,
+error_vs_k,random_designs,sensor_loss,random_placement}.csv, DIR/sweeps_plot.json and DIR/summary.md.
+
+References: O/inversions/{results,all600_results,uq_results}.csv and O/vel_noise/inversions.csv (Perlmutter).
+Where those were not transferred (Frontier), the ref_* columns of the Perlmutter collected tables
+O/sweeps/{window_sweep,error_vs_k}.csv (copied from them by this script on Perlmutter) are used instead; the
+velocity references (vel_noise, alpha = 0.0154) only at alpha = 0.0154.  Without either the summary says so.
+
+--base-dir: the round-1 directory, read only: its runs are merged with those of DIR (the fp64 re-selections
+of sweep_specs.py --fp64-manifest, design meta "precision": "fp64").  Every table with greedy designs gets the
+columns precision (fp32-selected: stored design; fp64: re-selection; not selected: ad hoc 175 / all 600),
+k_storage and first_diff_k (from the manifest, fp64 rows), and DIR/README.md is written.
 """
 import argparse
 import csv
@@ -14,6 +24,7 @@ import glob
 import json
 import math
 import os
+import re
 import sys
 
 import numpy as np
@@ -25,6 +36,8 @@ O = aoed_paths.OUT
 VALS = ["doptimal", "aqoi", "qoi", "qvar", "qerr_noisy", "qerr_clean"]
 SPLIT = ["qvar_fc", "qvar_win", "qerr_fc_noisy", "qerr_fc_clean", "qerr_win_noisy", "qerr_win_clean"]
 MINT = ["m_int_noisy", "m_int_clean"]
+PREC = ["precision", "k_storage", "first_diff_k"]
+FP32, FP64, NOSEL = "fp32-selected", "fp64", "not selected"
 LOWER_BETTER = {"qvar", "qerr_noisy", "qerr_clean", "m_int_noisy", "m_int_clean", "qvar_fc", "qerr_fc_noisy",
                 "qerr_fc_clean"}
 
@@ -85,20 +98,64 @@ def fmt(v):
     return "" if v is None else v
 
 
-def ref_tables():
+def ref_tables(alpha=0.0154):
+    """(inv, uq, vn, note): reference inversions by name (results.csv / all600_results.csv; uq_results.csv;
+    vel_noise/inversions.csv at alpha = 0.0154, used only when ``alpha`` is 0.0154) and a line saying where
+    they came from."""
     def rd(p):
         return {r["name"]: r for r in csv.DictReader(open(p))} if os.path.exists(p) else {}
 
-    inv = rd(O + "/inversions/results.csv")
-    inv.update(rd(O + "/inversions/all600_results.csv"))
-    uq = rd(O + "/inversions/uq_results.csv")
-    vn = {}
-    p = O + "/vel_noise/inversions.csv"
-    if os.path.exists(p):
+    use_vn = alpha is not None and abs(float(alpha) - 0.0154) < 1e-12
+    vnote = "" if use_vn else (f"; no velocity reference at alpha = {alpha:g} (the vel_noise inversions are at "
+                               f"alpha = 0.0154)" if alpha is not None else "; alpha unknown: no velocity reference")
+    if os.path.exists(O + "/inversions/results.csv"):
+        inv = rd(O + "/inversions/results.csv")
+        inv.update(rd(O + "/inversions/all600_results.csv"))
+        uq = rd(O + "/inversions/uq_results.csv")
+        vn = {}
+        p = O + "/vel_noise/inversions.csv"
+        if os.path.exists(p) and use_vn:
+            for r in csv.DictReader(open(p)):
+                if r["subdir"] == "a0.0154":
+                    vn[r["name"]] = r
+        return inv, uq, vn, f"references: {O}/inversions/*.csv, {O}/vel_noise/inversions.csv{vnote}"
+    # the inversion tables are not on this machine: the ref_* columns of the Perlmutter collected tables
+    inv, uq, vn, src = {}, {}, {}, []
+    for t in ("window_sweep", "error_vs_k"):
+        p = f"{O}/sweeps/{t}.csv"
+        if not os.path.exists(p):
+            continue
+        src.append(p)
         for r in csv.DictReader(open(p)):
-            if r["subdir"] == "a0.0154":
-                vn[r["name"]] = r
-    return inv, uq, vn
+            nm = r.get("ref_name") or ""
+            if not nm or f(r.get("ref_qerr_noisy")) is None:
+                continue
+            ref = {"qoi_rel_err_noisy": r["ref_qerr_noisy"], "qoi_rel_err_clean": r["ref_qerr_clean"],
+                   "m_int_rel_err_noisy": r.get("ref_m_int_noisy"), "m_int_rel_err_clean": r.get("ref_m_int_clean")}
+            if nm.startswith("vel_noise a0.0154 "):
+                if use_vn:
+                    vn[nm[len("vel_noise a0.0154 "):]] = ref
+            else:
+                inv[nm] = ref
+                if f(r.get("ref_qvar")) is not None:
+                    uq[nm] = {"qoi_tr_post_over_prior": r["ref_qvar"]}
+    if not src:
+        return inv, uq, vn, (f"no reference available: neither {O}/inversions/*.csv nor the Perlmutter tables "
+                             f"{O}/sweeps/{{window_sweep,error_vs_k}}.csv exist here")
+    return inv, uq, vn, ("references: the Perlmutter inversions (inversions/*.csv, vel_noise/inversions.csv), "
+                         "which were not transferred, as copied into the ref_* columns of " + " and ".join(src)
+                         + " (10 significant digits)" + vnote)
+
+
+def precision_of(m, stored=FP32):
+    """(precision, k_storage, first_diff_k) of a design from its meta."""
+    if m.get("precision") == FP64:
+        return {"precision": FP64, "k_storage": m.get("k_storage"), "first_diff_k": m.get("first_diff_k")}
+    return {"precision": stored}
+
+
+def is_fp64(r):
+    return r.get("precision") == FP64
 
 
 def f(x):
@@ -116,11 +173,14 @@ def window_rows(res, perr, inv, uq, vn):
         rec = r["records"][-1]
         row = {"pressure": m["pressure"], "T": m["T"], "mode": m["mode"], "network": m["network"],
                "n_sensors": r["n_channels"], "vel_noise_ratio": r.get("vel_noise_ratio") if m["mode"] == "PV" else "",
-               **{k: rec.get(k) for k in VALS + SPLIT}, **perr.get((name, r["n_channels"]), {})}
-        # references (existing AutInv inversions) for the cases that exist
+               **{k: rec.get(k) for k in VALS + SPLIT}, **perr.get((name, r["n_channels"]), {}),
+               **precision_of(m, NOSEL if m["network"] in ("adhoc175", "all600") else FP32)}
+        # references (existing AutInv inversions) for the cases that exist (stored designs only)
         net, T, p, mode = m["network"], m["T"], m["pressure"], m["mode"]
         ref = None
-        if mode == "P" and T in (256, 420):
+        if is_fp64(row):
+            pass
+        elif mode == "P" and T in (256, 420):
             nm = {"adhoc175": f"uniform175_{p}_nt{T}", "all600": f"all600_{p}_nt{T}"}.get(net)
             if net.startswith(("aqoi", "doptimal")) and net.endswith(str(T)):
                 nm = f"{net[:-3]}_{p}_nt{T}"
@@ -128,7 +188,7 @@ def window_rows(res, perr, inv, uq, vn):
             if nm in uq:
                 row["ref_qvar"] = f(uq[nm].get("qoi_tr_post_over_prior"))
             row["ref_name"] = nm if ref else ""
-        if mode == "PV" and T == 420:
+        elif mode == "PV" and T == 420:
             nm = {"adhoc175": f"uniform175_{p}_nt420_VP", "aqoi420": f"aqoi-vnr1_{p}_nt420_VP"}.get(net)
             ref = vn.get(nm)
             row["ref_name"] = f"vel_noise a0.0154 {nm}" if ref else ""
@@ -138,12 +198,12 @@ def window_rows(res, perr, inv, uq, vn):
             row["ref_m_int_noisy"] = f(ref["m_int_rel_err_noisy"])
             row["ref_m_int_clean"] = f(ref["m_int_rel_err_clean"])
         rows.append(row)
-    rows.sort(key=lambda r: (r["pressure"], r["mode"], r["network"], r["T"]))
+    rows.sort(key=lambda r: (r["pressure"], r["mode"], r["network"], r["T"], r["precision"]))
     return rows
 
 
 WCOLS = (["pressure", "T", "mode", "network", "n_sensors", "vel_noise_ratio"] + VALS + SPLIT + MINT
-         + ["ref_name", "ref_qerr_noisy", "ref_qerr_clean", "ref_m_int_noisy", "ref_m_int_clean", "ref_qvar"])
+         + ["ref_name", "ref_qerr_noisy", "ref_qerr_clean", "ref_m_int_noisy", "ref_m_int_clean", "ref_qvar"] + PREC)
 
 
 def k_rows(res, perr, inv, cont, vn=None):
@@ -156,8 +216,8 @@ def k_rows(res, perr, inv, cont, vn=None):
             k = kc // 2 if pv else kc
             row = {"tag": m["tag"], "objective": m["objective"], "k": k, "source": "design",
                    "vel_noise_ratio": r.get("vel_noise_ratio") if pv else "",
-                   **{c: rec.get(c) for c in VALS}, **perr.get((name, kc), {})}
-            if k == 175:
+                   **{c: rec.get(c) for c in VALS}, **perr.get((name, kc), {}), **precision_of(m)}
+            if k == 175 and not is_fp64(row):
                 ref = inv.get(f"{m['objective']}_{m['tag']}")
                 if pv:  # results.csv velocity cases are the legacy alpha = 1 runs: vel_noise/ at alpha = 0.0154
                     short = {"aqoi": "aqoi-vnr1", "aoptimal": "aopt-vnr1"}.get(m["objective"])
@@ -172,15 +232,15 @@ def k_rows(res, perr, inv, cont, vn=None):
     for tag, obj, steps, pe, check in cont:
         for s in steps:
             row = {"tag": tag, "objective": obj, "k": s["k"], "source": "greedy continuation (block_greedy, fp64)",
-                   **{c: s.get(c) for c in VALS}, **pe.get(s["k"], {})}
+                   **{c: s.get(c) for c in VALS}, **pe.get(s["k"], {}), "precision": FP32}
             if s["k"] > 175:
                 rows.append(row)
-    rows.sort(key=lambda r: (r["tag"], r["objective"], r["k"]))
+    rows.sort(key=lambda r: (r["tag"], r["objective"], r["k"], r["precision"]))
     return rows
 
 
 KCOLS = ["tag", "objective", "k", "source", "vel_noise_ratio"] + VALS + MINT + [
-    "ref_name", "ref_qerr_noisy", "ref_qerr_clean", "ref_m_int_noisy", "ref_m_int_clean"]
+    "ref_name", "ref_qerr_noisy", "ref_qerr_clean", "ref_m_int_noisy", "ref_m_int_clean"] + PREC
 
 
 def read_continuation(dirpath, perr):
@@ -220,10 +280,10 @@ def loss_rows(res):
     for name, r in res.items():
         m = r["meta"]
         if m["kind"] == "none":
-            base[(m["tag"], m["base"])] = r["records"][-1]
+            base[(m["tag"], m["base"], m.get("precision"))] = r["records"][-1]
     for name, r in res.items():
         m = r["meta"]
-        b = base.get((m["tag"], m["base"]), {})
+        b = base.get((m["tag"], m["base"], m.get("precision")), {})
         recs = r["records"]
         rs = m["r"] if isinstance(m["r"], list) else [m["r"]]
         if m["kind"] == "top" and isinstance(m["r"], list):  # reverse-order sequence: records at 175 - r
@@ -232,16 +292,18 @@ def loss_rows(res):
             pairs = [(rs[0], recs[-1])]
         for rr, rec in pairs:
             row = {"tag": m["tag"], "base": m["base"], "kind": m["kind"], "r": rr, "draw": m.get("draw", ""),
-                   **{c: rec.get(c) for c in VALS}}
+                   "vel_noise_ratio": r.get("vel_noise_ratio") if m["tag"].endswith("_VP") else "",
+                   **{c: rec.get(c) for c in VALS}, **precision_of(m, NOSEL if m["base"] == "adhoc175" else FP32)}
             for c in ("qvar", "doptimal", "qerr_noisy", "qerr_clean"):
                 if c in b and rec.get(c) is not None:
                     row[f"d_{c}"] = rec[c] - b[c]
             rows.append(row)
-    rows.sort(key=lambda r: (r["tag"], r["base"], r["kind"], r["r"], str(r["draw"])))
+    rows.sort(key=lambda r: (r["tag"], r["base"], r["kind"], r["r"], str(r["draw"]), r["precision"]))
     return rows
 
 
-LCOLS = ["tag", "base", "kind", "r", "draw"] + VALS + ["d_qvar", "d_doptimal", "d_qerr_noisy", "d_qerr_clean"]
+LCOLS = (["tag", "base", "kind", "r", "draw"] + VALS + ["d_qvar", "d_doptimal", "d_qerr_noisy", "d_qerr_clean"]
+         + ["vel_noise_ratio"] + PREC)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -251,15 +313,16 @@ def placement(rnd, krows, wrows, lres):
     metrics = VALS + MINT
     for tag in sorted({r["tag"] for r in rnd}):
         R = [r for r in rnd if r["tag"] == tag]
-        cands = {f"{r['objective']}": r for r in krows if r["tag"] == tag and r["k"] == 175 and r["source"] == "design"}
+        cands = {(r["objective"], r["precision"]): r for r in krows
+                 if r["tag"] == tag and r["k"] == 175 and r["source"] == "design"}
         p, rest = tag.split("_", 1)
         nt = int(rest.split("_")[0][2:])
         mode = "PV" if tag.endswith("_VP") else "P"
         ad = [w for w in wrows if w["pressure"] == p and w["T"] == nt and w["mode"] == mode and w["network"] == "adhoc175"]
         if ad:
-            cands["adhoc175"] = ad[0]
-        for dname, d in cands.items():
-            row = {"tag": tag, "design": dname, "n_random": len(R)}
+            cands[("adhoc175", NOSEL)] = ad[0]
+        for (dname, _), d in cands.items():
+            row = {"tag": tag, "design": dname, "n_random": len(R), **{c: d.get(c) for c in PREC}}
             for mtr in metrics:
                 x = d.get(mtr)
                 pc, z = pct_z(f(x), [f(r.get(mtr)) for r in R], mtr in LOWER_BETTER)
@@ -311,10 +374,25 @@ def dist(vals):
             "p5": q[0], "median": q[1], "p95": q[2], "max": a.max()}
 
 
+def labelled(rows, key):
+    """Copies for the text tables: fp64 re-selections named f64_<name> in column ``key``."""
+    return [{**r, key: f"f64_{r[key]}"} if is_fp64(r) else r for r in rows]
+
+
+def ordered(present, known):
+    """``known`` names first (each followed by its f64_ version), then the other names present."""
+    out = []
+    for n in known:
+        out += [x for x in (n, f"f64_{n}") if x in present and x not in out]
+    return out + sorted(x for x in present if x not in out)
+
+
 def summary_tables(W, K, R, P, L):
+    W, K, P, L = labelled(W, "network"), labelled(K, "objective"), labelled(P, "design"), labelled(L, "base")
     s = "# Sweep tables (generated by sweep_collect.py)\n\n"
     s += "## 1. Observation window\n"
-    nets = ["adhoc175", "aqoi420", "doptimal420", "aqoi256", "doptimal256", "all600"]
+    nets = ordered({r["network"] for r in W}, ["adhoc175", "aqoi420", "doptimal420", "aqoi256", "doptimal256",
+                                               "qoi420", "aoptimal420", "qoi256", "aoptimal256", "all600"])
     for p in ("eul", "lag"):
         for mode in ("P", "PV"):
             rows = [r for r in W if r["pressure"] == p and r["mode"] == mode]
@@ -362,7 +440,7 @@ def summary_tables(W, K, R, P, L):
     for tag in sorted({r["tag"] for r in L}):
         rows = [r for r in L if r["tag"] == tag]
         out = []
-        for b in ("adhoc175", "aqoi", "doptimal"):
+        for b in ordered({r["base"] for r in rows}, ["adhoc175", "aqoi", "doptimal", "qoi", "aoptimal"]):
             for kind in ("random", "top", "vfail_random", "vfail_top"):
                 for r_ in (5, 10, 20, 40):
                     sel = [r for r in rows if r["base"] == b and r["kind"] == kind and r["r"] == r_]
@@ -379,23 +457,27 @@ def summary_tables(W, K, R, P, L):
             s += f"\n### {tag}: change against the intact base (mean, sd over draws)\n\n" + table(
                 out, ["base", "kind", "r", "n", "d_qvar", "d_qvar_sd", "d_doptimal", "d_qerr_noisy", "d_qerr_noisy_sd",
                       "d_qerr_clean", "d_qerr_clean_sd"])
-        base = [r for r in rows if r["kind"] == "none"]
     return s
 
 
-def validation_lines(W, K, cont):
-    out = []
+def validation_lines(W, K, cont, refnote=""):
+    out = [f"* {refnote}."] if refnote else []
     for name, rows in (("window (T = 256 / 420)", W), ("error vs k (k = 175)", K)):
         q = [abs(f(r[c]) - f(r["ref_" + c])) for r in rows if r.get("ref_qerr_noisy") is not None
              for c in ("qerr_noisy", "qerr_clean") if f(r.get(c)) is not None]
-        m = [abs(f(r[c]) / f(r["ref_" + c]) - 1) for r in rows if r.get("ref_m_int_noisy") is not None
-             for c in ("m_int_noisy", "m_int_clean") if f(r.get(c)) is not None]
+        m = [abs(f(r[c]) / f(r["ref_" + c]) - 1) for r in rows if f(r.get("ref_m_int_noisy")) is not None
+             for c in ("m_int_noisy", "m_int_clean") if f(r.get(c)) is not None and f(r.get("ref_" + c))]
         v = [abs(f(r["qvar"]) - f(r["ref_qvar"])) for r in rows if f(r.get("ref_qvar")) is not None]
         refs = sorted({r.get("ref_name") for r in rows if r.get("ref_name")})
-        out.append(f"* {name}: {len(refs)} reference cases; QoI error max abs. diff "
-                   f"{max(q) if q else float('nan'):.1e} (references carry 7 digits), m_int max rel. diff "
-                   f"{max(m) if m else float('nan'):.1e} ({len(m)} values), qvar vs uq_results.csv max abs. diff "
-                   f"{max(v) if v else float('nan'):.1e} ({len(v)} values).")
+        if not refs:
+            out.append(f"* {name}: no reference available for these designs.")
+            continue
+        line = (f"* {name}: {len(refs)} reference cases; QoI error max abs. diff {max(q):.1e} (references carry "
+                f"7 digits)" if q else f"* {name}: {len(refs)} reference cases; no QoI error to compare")
+        line += f", m_int max rel. diff {max(m):.1e} ({len(m)} values)" if m else ", m_int: no values to compare"
+        if v:
+            line += f", qvar vs uq_results.csv max abs. diff {max(v):.1e} ({len(v)} values)"
+        out.append(line + ".")
     for tag, obj, steps, pe, check in cont:
         if check is not None:
             d = np.loadtxt(f"{O}/designs/{obj}_{tag}.txt", ndmin=2)[: len(check), 0].astype(int).tolist()
@@ -406,6 +488,7 @@ def validation_lines(W, K, cont):
 
 def findings(W, K, R, P, L):
     """Number-only statements derived from the tables (no interpretation)."""
+    W, K, P = labelled(W, "network"), labelled(K, "objective"), labelled(P, "design")
     out = []
 
     def w(p, m, n, T, c):
@@ -415,17 +498,19 @@ def findings(W, K, R, P, L):
 
     for p in ("eul", "lag"):
         for m in ("P", "PV"):
-            a = [w(p, m, "adhoc175", T, "qvar") for T in (30, 120, 256, 420)]
-            b = [w(p, m, "aqoi420", T, "qvar") for T in (30, 120, 256, 420)]
-            if None not in a + b:
-                out.append(f"* window, {p} {m}: qvar at T = 30 / 120 / 256 / 420 s: ad hoc 175 "
-                           + " / ".join(f"{x:.4g}" for x in a) + "; aqoi (420 s) " + " / ".join(f"{x:.4g}" for x in b) + ".")
-            fc = [w(p, m, "aqoi420", T, "qvar_fc") for T in (60, 120, 256, 360)]
-            if None not in fc:
-                out.append(f"  forecast part (u >= T) qvar of aqoi (420 s) at T = 60 / 120 / 256 / 360 s: "
-                           + " / ".join(f"{x:.4g}" for x in fc) + ".")
+            for net, lab in (("aqoi420", "aqoi (420 s)"), ("f64_aqoi420", "fp64 re-selected aqoi (420 s)")):
+                a = [w(p, m, "adhoc175", T, "qvar") for T in (30, 120, 256, 420)]
+                b = [w(p, m, net, T, "qvar") for T in (30, 120, 256, 420)]
+                if None not in a + b:
+                    out.append(f"* window, {p} {m}: qvar at T = 30 / 120 / 256 / 420 s: ad hoc 175 "
+                               + " / ".join(f"{x:.4g}" for x in a) + f"; {lab} " + " / ".join(f"{x:.4g}" for x in b) + ".")
+                fc = [w(p, m, net, T, "qvar_fc") for T in (60, 120, 256, 360)]
+                if None not in fc:
+                    out.append(f"  forecast part (u >= T) qvar of {lab} at T = 60 / 120 / 256 / 360 s: "
+                               + " / ".join(f"{x:.4g}" for x in fc) + ".")
     for tag in sorted({r["tag"] for r in K}):
-        for o in ("aqoi", "doptimal"):
+        present = {r["objective"] for r in K if r["tag"] == tag}
+        for o in [x for x in ordered(present, ["aqoi", "doptimal"]) if x in ("aqoi", "doptimal") or x.startswith("f64_")]:
             rows = [r for r in K if r["tag"] == tag and r["objective"] == o and r["source"] == "design"]
             q175 = [f(r["qvar"]) for r in rows if r["k"] == 175]
             if not q175:
@@ -445,28 +530,120 @@ def findings(W, K, R, P, L):
     return out
 
 
-def write_summary(D, W, K, R, P, L, cont):
+def write_summary(D, W, K, R, P, L, cont, alpha=None, refnote=""):
     s = "# Sweep studies: summary (generated by sweep_collect.py)\n\n"
-    s += ("Prior scale 1e4; 1 % noise; velocity channels at noise ratio alpha = 0.0154. `qvar` = remaining fraction "
+    al = f"alpha = {alpha:g}" if alpha is not None else "alpha unknown (pass --alpha)"
+    rd = "README.md" if os.path.exists(f"{D}/README.md") else f"README.md of {O}/sweeps (Perlmutter)"
+    s += (f"Prior scale 1e4; 1 % noise; velocity channels at noise ratio {al}. `qvar` = remaining fraction "
           "of the prior QoI variance (expected; smaller is better). Realised errors (QoI relative error, time-integrated "
           "parameter error `m_int`) come from ONE true event and ONE noise realisation: single samples. Definitions, "
-          "files, seeds and what was scaled down: README.md; every table: summary_tables.md.\n\n")
-    s += "## Validation\n\n" + "\n".join(validation_lines(W, K, cont)) + "\n\n"
+          f"files, seeds and what was scaled down: {rd}; every table: summary_tables.md.\n\n")
+    if any(is_fp64(r) for r in W + K + L):
+        s += ("Designs named `f64_<name>` are the fp64 re-selections of the stored designs (column `precision` = fp64 "
+              "in the csv tables), added next to the stored (fp32-selected) ones.\n\n")
+    s += "## Validation\n\n" + "\n".join(validation_lines(W, K, cont, refnote)) + "\n\n"
     s += "## Key numbers\n\n" + "\n".join(findings(W, K, R, P, L)) + "\n\n"
     s += "## Counts\n\n" + f"window rows {len(W)}, error-vs-k rows {len(K)}, random designs {len(R)}, loss rows {len(L)}.\n\n"
     s += summary_tables(W, K, R, P, L).split("\n", 2)[2]
     open(f"{D}/summary.md", "w").write(s)
 
 
+def infer_alpha(D, res):
+    m = re.search(r"_a([0-9.]+)$", os.path.basename(os.path.normpath(D)))
+    if m:
+        return float(m.group(1))
+    v = {r.get("vel_noise_ratio") for st in res.values() for r in st.values() if "_VP" in r["name"] or "_PV_" in r["name"]}
+    return float(v.pop()) if len(v) == 1 else None
+
+
+def spec_names(D):
+    """Design names in DIR/specs/*.json (fp64 additions) plus DIR/specs/seeded_names.txt."""
+    names = set()
+    for p in glob.glob(f"{D}/specs/*.json"):
+        js = json.load(open(p))
+        if isinstance(js, dict) and "designs" in js:
+            names.update(d["name"] for d in js["designs"])
+    p = f"{D}/specs/seeded_names.txt"
+    if os.path.exists(p):
+        names.update(x.strip() for x in open(p) if x.strip())
+    return names
+
+
+def write_readme(D, B, res, W, K, L, P, alpha, refnote):
+    """DIR/README.md of a round-2 directory: what was added, counts, what was not run."""
+    book = f"{D}/specs/fp64_designs.json"
+    bk = json.load(open(book)) if os.path.exists(book) else {"used": [], "skipped": []}
+    names = {n for st in res.values() for n in st}
+    new = {n for st in res.values() for n, r in st.items() if r.get("meta", {}).get("precision") == FP64}
+    want = spec_names(D)
+    missing = sorted(want - names)
+    y = sorted(glob.glob(f"{D}/runs/*/y/*.json"))
+    s = f"# Sweeps with the fp64 re-selections added (alpha = {alpha:g})\n\n" if alpha is not None else "# Sweeps\n\n"
+    s += (f"Generated by mixed_obs/sweep_collect.py --dir {D} --base-dir {B}.\n\n"
+          f"The tables here hold every row of the round-1 sweeps ({B}, read only, not modified) and, ADDED to them, "
+          "the fp64 re-selections of the stored designs (selected with fp32 storage) wherever a stored design is a "
+          "sweep design: as window network, error-vs-k design, sensor-loss base and in the comparison with the "
+          "random designs. Column `precision`: `fp32-selected` (stored greedy design, round 1), `fp64` "
+          "(re-selection, round 2), `not selected` (ad hoc 175, all 600). Columns `k_storage`, `first_diff_k`: "
+          "from the manifest (fp64 rows). In summary.md the re-selections are named `f64_<network / objective / "
+          "base>`.\n\n")
+    s += f"Manifest: `{bk.get('manifest')}`.\n\n## Re-selections added ({len(bk['used'])})\n\n"
+    s += "| design | stored | setup | velocity | alpha (selection) | first_diff_k | k_storage | window | error vs k | loss |\n"
+    s += "|---|---|---|---|---|---|---|---|---|---|\n"
+    for e in bk["used"]:
+        nd = e.get("n_designs", {})
+        s += (f"| {e['name']} | {e['stored']} | {e['setup']} | {e['velocity']} | {fmtc(e['alpha'])} | "
+              f"{fmtc(e['first_diff_k'])} | {fmtc(e['k_storage'])} | {nd.get('window', '')} | {nd.get('error_vs_k', '')} | "
+              f"{nd.get('loss', '')} |\n")
+    if bk.get("velocity_only"):
+        s += ("\nPressure-only additions do not depend on alpha: evaluated once in the alpha = 0.0154 directory and "
+              "seeded here (results_g*_a0.0154.jsonl, param_errors_a0.0154_pressure_only.json; "
+              "frontier/tools/seed_results.py); the eval counts above are those of that directory.\n")
+    if bk["skipped"]:
+        s += f"\nManifest entries not used ({len(bk['skipped'])}):\n\n" + "".join(
+            f"* {e['name']}: {e['reason']}\n" for e in bk["skipped"])
+    s += "\n## Counts\n\n| table | round-1 rows | fp64 rows |\n|---|---|---|\n"
+    for t, rows in (("window_sweep.csv", W), ("error_vs_k.csv", K), ("sensor_loss.csv", L), ("random_placement.csv", P)):
+        s += f"| {t} | {sum(not is_fp64(r) for r in rows)} | {sum(is_fp64(r) for r in rows)} |\n"
+    ks = (1, 2, 5, 10, 25, 50, 75, 100, 125, 150, 175)  # sweep_specs.KS: the solved prefixes
+    solved = [r for r in W if is_fp64(r)] + [r for r in K if is_fp64(r) and r["k"] in ks]
+    nm = sum(1 for r in solved if f(r.get("m_int_noisy")) is not None)
+    ns = len(solved)
+    s += (f"\nfp64 design evaluations found: {len(new)} (eval_sets.py, fp64 engine); y files here: {len(y)}; "
+          f"fp64 window / error-vs-k rows with m_int: {nm} of {ns} solved prefixes.\n")
+    s += (f"\nMissing evaluations (in the specs, no result yet): {len(missing)}"
+          + (": " + ", ".join(missing[:20]) + (" ..." if len(missing) > 20 else "") if missing else "") + ".\n")
+    s += ("\n## Not run for the re-selections\n\n"
+          "* random designs: unchanged (the same 200 subsets per setup, round-1 rows); only the comparison "
+          "(random_placement.csv) gains the fp64 designs;\n"
+          "* ad hoc 175, all 600, leave-one-out and the ad hoc top-r removals: unchanged (not greedy designs);\n"
+          "* sensor-loss draws: the round-1 draws (index/loss_draws.txt: positions in the base's sensors sorted by id) "
+          "applied to the fp64 base's own sorted sensor list, so where the sets differ, other sensors are removed; "
+          "top-r: the first r sensors of the fp64 greedy order; sensor-loss rows have no y files (as round 1);\n"
+          "* the greedy continuation beyond k = 175 (runs/continue), the standard A of the random designs (stdA) and "
+          "the paired-noise runs: not run for the fp64 designs;\n"
+          f"* {refnote}; the fp64 designs have no reference inversions.\n")
+    open(f"{D}/README.md", "w").write(s)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dir", default=O + "/sweeps")
+    ap.add_argument("--base-dir", default=None,
+                    help="round-1 sweeps directory (read only) whose runs are merged with those of --dir")
+    ap.add_argument("--alpha", type=float, default=None,
+                    help="velocity noise ratio of the directory (default: from the name ..._a<alpha>)")
     a = ap.parse_args()
-    D = a.dir
-    inv, uq, vn = ref_tables()
-    perr = read_perr(D)
-    res = {st: read_jsonl(glob.glob(f"{D}/runs/{st}/results_g*.jsonl")) for st in ("window", "k", "random", "loss")}
-    cont = read_continuation(D, perr)
+    D, B = a.dir, a.base_dir
+    dirs = [B, D] if B else [D]
+    res = {st: read_jsonl(sum([glob.glob(f"{d}/runs/{st}/results_g*.jsonl") for d in dirs], []))
+           for st in ("window", "k", "random", "loss")}
+    alpha = a.alpha if a.alpha is not None else infer_alpha(D, res)
+    inv, uq, vn, refnote = ref_tables(alpha)
+    perr = {}
+    for d in dirs:
+        perr.update(read_perr(d))
+    cont = read_continuation(B or D, perr)
     W = window_rows(res["window"], perr, inv, uq, vn)
     K = k_rows(res["k"], perr, inv, cont, vn)
     R = random_rows(res["random"], perr)
@@ -476,19 +653,23 @@ def main():
     write_csv(f"{D}/random_designs.csv", R, ["tag", "subset", "vel_noise_ratio"] + VALS + MINT)
     write_csv(f"{D}/sensor_loss.csv", L, LCOLS)
     P = placement(R, K, W, res["loss"])
-    pcols = ["tag", "design", "n_random"] + sum([[m, f"{m}_pct", f"{m}_z", f"{m}_n"] for m in VALS + MINT], [])
+    pcols = ["tag", "design", "n_random"] + sum([[m, f"{m}_pct", f"{m}_z", f"{m}_n"] for m in VALS + MINT], []) + PREC
     write_csv(f"{D}/random_placement.csv", P, pcols)
     json.dump({"window": W, "error_vs_k": K, "random": R, "random_placement": P, "sensor_loss": L,
                "continuation_check": [{"tag": t, "objective": o, "first_picks_from_scratch": c} for t, o, _, _, c in cont],
+               "alpha": alpha, "references": refnote,
                "notes": {"qvar": "remaining QoI variance fraction tr(Gpost)/tr(Gq)",
                          "fc": "QoI times u >= T (forecast part); win: u < T",
-                         "m_int": "time-integrated parameter error (cumulative trapezoid, l2 over steps x nodes)"}},
+                         "m_int": "time-integrated parameter error (cumulative trapezoid, l2 over steps x nodes)",
+                         "precision": "fp32-selected: stored design; fp64: re-selection; not selected: ad hoc / all 600"}},
               open(f"{D}/sweeps_plot.json", "w"), default=float)
     open(f"{D}/summary_tables.md", "w").write(summary_tables(W, K, R, P, L))
-    write_summary(D, W, K, R, P, L, cont)
+    if B:
+        write_readme(D, B, res, W, K, L, P, alpha, refnote)
+    write_summary(D, W, K, R, P, L, cont, alpha, refnote)
     counts = {k: len(v) for k, v in res.items()}
     print("rows:", {"window": len(W), "error_vs_k": len(K), "random": len(R), "loss": len(L), "placement": len(P)},
-          "designs:", counts, "param errors:", len(perr) // 2)
+          "designs:", counts, "param errors:", len(perr) // 2, "|", refnote)
 
 
 if __name__ == "__main__":
