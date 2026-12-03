@@ -37,6 +37,14 @@ VALS = ["doptimal", "aqoi", "qoi", "qvar", "qerr_noisy", "qerr_clean"]
 SPLIT = ["qvar_fc", "qvar_win", "qerr_fc_noisy", "qerr_fc_clean", "qerr_win_noisy", "qerr_win_clean"]
 MINT = ["m_int_noisy", "m_int_clean"]
 PREC = ["precision", "k_storage", "first_diff_k"]
+STDA_NOTE = ("`aoptimal` (random_designs.csv, random_placement.csv) = the standard-A objective value of "
+             "lagrangian/cross_eval_gpu.py at k = 175: tr(K^-1 M), K the design's data-space matrix and M = G G^* "
+             "(M_<tag>_2d.h5; p+v designs: the paired form of select_velocity.py, _compute_value), the reduction "
+             "term of the A-criterion: LARGER is better (more parameter variance removed); its _pct column is the % of "
+             "random designs with a smaller value.  Random designs: <round-1 dir>/stdA_random/ (STAGE=stdA of "
+             "frontier/02_sweeps.sbatch); greedy, ad hoc and fp64 designs: the round-1 cross-evaluation "
+             "xeval_a<alpha>/ (fp64 designs only where the cross-evaluated file is the one used here). Computed by "
+             "select_velocity.py's evaluator (fp64 arithmetic on the fp32-stored factor), not by eval_sets.py.")
 FP32, FP64, NOSEL = "fp32-selected", "fp64", "not selected"
 LOWER_BETTER = {"qvar", "qerr_noisy", "qerr_clean", "m_int_noisy", "m_int_clean", "qvar_fc", "qerr_fc_noisy",
                 "qerr_fc_clean"}
@@ -148,10 +156,12 @@ def ref_tables(alpha=0.0154):
 
 
 def precision_of(m, stored=FP32):
-    """(precision, k_storage, first_diff_k) of a design from its meta."""
+    """(precision, k_storage, first_diff_k, m_storage, selected_alpha) of a design from its meta."""
+    out = {"selected_alpha": m["selected_alpha"]} if m.get("selected_alpha") is not None else {}
     if m.get("precision") == FP64:
-        return {"precision": FP64, "k_storage": m.get("k_storage"), "first_diff_k": m.get("first_diff_k")}
-    return {"precision": stored}
+        return {"precision": FP64, "k_storage": m.get("k_storage"), "first_diff_k": m.get("first_diff_k"),
+                "m_storage": m.get("m_storage"), **out}
+    return {"precision": stored, **out}
 
 
 def is_fp64(r):
@@ -214,7 +224,8 @@ def k_rows(res, perr, inv, cont, vn=None):
         for rec in r["records"]:
             kc = rec["k_channels"]
             k = kc // 2 if pv else kc
-            row = {"tag": m["tag"], "objective": m["objective"], "k": k, "source": "design",
+            row = {"tag": m["tag"], "objective": m["objective"], "k": k,
+                   "source": f"alias of {r['alias_of']} (identical order, not recomputed)" if r.get("alias_of") else "design",
                    "vel_noise_ratio": r.get("vel_noise_ratio") if pv else "",
                    **{c: rec.get(c) for c in VALS}, **perr.get((name, kc), {}), **precision_of(m)}
             if k == 175 and not is_fp64(row):
@@ -235,7 +246,7 @@ def k_rows(res, perr, inv, cont, vn=None):
                    **{c: s.get(c) for c in VALS}, **pe.get(s["k"], {}), "precision": FP32}
             if s["k"] > 175:
                 rows.append(row)
-    rows.sort(key=lambda r: (r["tag"], r["objective"], r["k"], r["precision"]))
+    rows.sort(key=lambda r: (r["tag"], r["objective"], r["k"], r["precision"], str(r.get("selected_alpha", ""))))
     return rows
 
 
@@ -262,14 +273,53 @@ def read_continuation(dirpath, perr):
     return out
 
 
-def random_rows(res, perr):
+def read_stda(dirs, alpha):
+    """Standard A (cross_eval_gpu.py objective aoptimal, k = 175) of the random designs, {(tag, subset): value},
+    and {tag: source file}: <dir>/stdA_random/xeval_<tag>_aoptimal.json (frontier/02_sweeps.sbatch STAGE=stdA;
+    designs r_<subset>); pressure-only tags also from the alpha = 0.0154 sibling directory (computed once)."""
+    out, src = {}, {}
+    for d in dirs:
+        if not d:
+            continue
+        cands = [(d, True)] + [(re.sub(r"_a[0-9.]+$", "_a0.0154", os.path.normpath(d)), False)]
+        for dd, vp_ok in cands:
+            for p in sorted(glob.glob(f"{dd}/stdA_random/xeval_*_aoptimal.json")):
+                js = json.load(open(p))
+                tag = js["tag"]
+                if tag in src or (tag.endswith("_VP") and not vp_ok):
+                    continue
+                src[tag] = p
+                for nm, v in js["values"].items():
+                    if nm.startswith("r_") and v.get("175") is not None:
+                        out[(tag, int(nm[2:]))] = float(v["175"])
+    return out, src
+
+
+def read_xeval_a(dirs, alpha):
+    """Round-1 cross-evaluation standard A at k = 175, {(tag, design name): value}: <results>/xeval_a<alpha>/
+    xeval_<tag>_aoptimal.json, pressure-only tags from xeval_a0.0154."""
+    out = {}
+    roots = {os.path.dirname(os.path.normpath(d)) for d in dirs if d}
+    for root in roots:
+        for a in ([f"{alpha:g}"] if alpha is not None else []) + ["0.0154"]:
+            for p in sorted(glob.glob(f"{root}/xeval_a{a}/xeval_*_aoptimal.json")):
+                js = json.load(open(p))
+                if js["tag"].endswith("_VP") and a != (f"{alpha:g}" if alpha is not None else None):
+                    continue
+                for nm, v in js["values"].items():
+                    if isinstance(v, dict) and v.get("175") is not None:
+                        out.setdefault((js["tag"], nm), float(v["175"]))
+    return out
+
+
+def random_rows(res, perr, stda=None):
     rows = []
     for name, r in res.items():
         m = r["meta"]
         rec = r["records"][-1]
         rows.append({"tag": m["tag"], "subset": m["subset"], "vel_noise_ratio": r.get("vel_noise_ratio") if
                      m["tag"].endswith("_VP") else "", **{c: rec.get(c) for c in VALS},
-                     **perr.get((name, r["n_channels"]), {})})
+                     **perr.get((name, r["n_channels"]), {}), "aoptimal": (stda or {}).get((m["tag"], m["subset"]))})
     rows.sort(key=lambda r: (r["tag"], r["subset"]))
     return rows
 
@@ -307,8 +357,11 @@ LCOLS = (["tag", "base", "kind", "r", "draw"] + VALS + ["d_qvar", "d_doptimal", 
 
 
 # ---------------------------------------------------------------------------------------------
-def placement(rnd, krows, wrows, lres):
-    """Where the greedy designs (k = 175) and the ad hoc 175 set fall in each random distribution."""
+def placement(rnd, krows, wrows, lres, xa=None, f64_xeval=()):
+    """Where the greedy designs (k = 175) and the ad hoc 175 set fall in each random distribution.  xa: standard A
+    at k = 175 of the designs from the round-1 cross-evaluation (read_xeval_a); f64_xeval: names of fp64 designs
+    whose cross-evaluated file is the one used here."""
+    xa = xa or {}
     out = []
     metrics = VALS + MINT
     for tag in sorted({r["tag"] for r in rnd}):
@@ -329,6 +382,11 @@ def placement(rnd, krows, wrows, lres):
                 row[mtr] = f(x)
                 row[f"{mtr}_pct"], row[f"{mtr}_z"] = pc, z
                 row[f"{mtr}_n"] = sum(1 for r in R if f(r.get(mtr)) is not None)
+            nm = {NOSEL: "uniform175", FP64: f"f64_{dname}_{tag}"}.get(row["precision"], f"{dname}_{tag}")
+            x = xa.get((tag, nm)) if row["precision"] != FP64 or nm in f64_xeval else None
+            pc, z = pct_z(x, [f(r.get("aoptimal")) for r in R], False)
+            row["aoptimal"], row["aoptimal_pct"], row["aoptimal_z"] = x, pc, z
+            row["aoptimal_n"] = sum(1 for r in R if f(r.get("aoptimal")) is not None)
             out.append(row)
     return out
 
@@ -428,7 +486,8 @@ def summary_tables(W, K, R, P, L):
     s += "\n## 3. Random 175-sensor designs\n"
     for tag in sorted({r["tag"] for r in R}):
         rows = [r for r in R if r["tag"] == tag]
-        dd = [{"metric": m, **dist([f(r.get(m)) for r in rows])} for m in VALS + MINT]
+        dd = [{"metric": m, **dist([f(r.get(m)) for r in rows])} for m in VALS + MINT + ["aoptimal"]]
+        dd = [x for x in dd if len(x) > 1]
         s += f"\n### {tag}: distribution over the random subsets\n\n" + table(
             dd, ["metric", "n", "mean", "sd", "min", "p5", "median", "p95", "max"])
         pp = [r for r in P if r["tag"] == tag]
@@ -538,6 +597,8 @@ def write_summary(D, W, K, R, P, L, cont, alpha=None, refnote=""):
           "of the prior QoI variance (expected; smaller is better). Realised errors (QoI relative error, time-integrated "
           "parameter error `m_int`) come from ONE true event and ONE noise realisation: single samples. Definitions, "
           f"files, seeds and what was scaled down: {rd}; every table: summary_tables.md.\n\n")
+    if any(f(r.get("aoptimal")) is not None for r in R):
+        s += STDA_NOTE + "\n\n"
     if any(is_fp64(r) for r in W + K + L):
         s += ("Designs named `f64_<name>` are the fp64 re-selections of the stored designs (column `precision` = fp64 "
               "in the csv tables), added next to the stored (fp32-selected) ones.\n\n")
@@ -613,6 +674,8 @@ def write_readme(D, B, res, W, K, L, P, alpha, refnote):
           f"fp64 window / error-vs-k rows with m_int: {nm} of {ns} solved prefixes.\n")
     s += (f"\nMissing evaluations (in the specs, no result yet): {len(missing)}"
           + (": " + ", ".join(missing[:20]) + (" ..." if len(missing) > 20 else "") if missing else "") + ".\n")
+    na = sum(1 for r in P if f(r.get("aoptimal")) is not None)
+    s += (f"\n## Standard A\n\n{STDA_NOTE}\nrandom_placement.csv rows with a standard-A value: {na} of {len(P)}.\n")
     s += ("\n## Not run for the re-selections\n\n"
           "* random designs: unchanged (the same 200 subsets per setup, round-1 rows); only the comparison "
           "(random_placement.csv) gains the fp64 designs;\n"
@@ -626,6 +689,63 @@ def write_readme(D, B, res, W, K, L, P, alpha, refnote):
     open(f"{D}/README.md", "w").write(s)
 
 
+DKCOLS = [c for c in KCOLS if c not in PREC] + ["precision", "k_storage", "m_storage", "selected_alpha"]
+
+
+def collect_disp(D, alpha):
+    """sweeps_disp_a<alpha>: error_vs_k.csv of the displacement designs (round-1 columns + precision, k_storage,
+    m_storage, selected_alpha), aliases of fp64 re-selections with the stored order filled from their stored
+    design, and README.md."""
+    res = read_jsonl(glob.glob(f"{D}/runs/k/results_g*.jsonl"))
+    perr = read_perr(D)
+    book = json.load(open(f"{D}/specs/disp_designs.json"))
+    for x in book["aliases"]:
+        src = res.get(f"k_{x['alias_of']}")
+        if src is None:
+            continue
+        res[f"k_{x['name']}"] = {**src, "name": f"k_{x['name']}", "meta": x["meta"], "alias_of": f"k_{x['alias_of']}"}
+        for (n, kc), v in list(perr.items()):
+            if n == f"k_{x['alias_of']}":
+                perr[(f"k_{x['name']}", kc)] = v
+    K = k_rows(res, perr, {}, [], {})
+    write_csv(f"{D}/error_vs_k.csv", K, DKCOLS)
+    want = spec_names(D) | {f"k_{x['name']}" for x in book["aliases"]}
+    missing = sorted(want - set(res))
+    ks = (1, 2, 5, 10, 25, 50, 75, 100, 125, 150, 175)
+    solved = [r for r in K if r["k"] in ks]
+    nm = sum(1 for r in solved if f(r.get("m_int_noisy")) is not None)
+    s = f"# Error versus k of the displacement-goal designs (alpha = {alpha:g})\n\n" if alpha is not None else "# Error versus k\n\n"
+    s += (f"Generated by mixed_obs/sweep_collect.py --dir {D} --disp. Specs: mixed_obs/sweep_specs.py --disp "
+          f"(frontier/17_sweeps_disp.sbatch). Every adisp_* / ahist_* design (pressure only and p+v) in "
+          f"{', '.join(book['dirs'])}, and the adisp / ahist fp64 re-selections of the manifest "
+          f"{book.get('manifest')} that are not superseded, evaluated with eval_sets.py (fp64) in its own setup: "
+          "every k recorded, y = K^-1 d solved at k = " + ", ".join(map(str, ks)) + " (p+v: per sensor), then the "
+          f"time-integrated parameter errors (param_error.py). Velocity channels at noise ratio alpha = "
+          f"{alpha:g}; p+v designs selected at either alpha are evaluated under both (column `selected_alpha`: the "
+          "alpha the design was selected for; blank for pressure-only designs). Pressure-only rows do not depend on "
+          "alpha: computed in the alpha = 0.0154 directory and seeded into the other.\n\n"
+          "Columns: those of the round-1 sweeps error_vs_k.csv, then `precision` (fp32-selected: stored or round-1 "
+          "Frontier selection with fp32 storage; fp64: re-selection), `k_storage`, `m_storage` (manifest, fp64 rows), "
+          "`selected_alpha`. `source` = `alias of k_<stored> ...` for an fp64 re-selection whose order equals the "
+          "stored design's: its rows are the stored design's, not recomputed. No reference inversions exist for "
+          "these designs (ref_* columns blank).\n\n")
+    s += "| design | file | objective | tag | selected alpha | precision | evaluated |\n|---|---|---|---|---|---|---|\n"
+    for x in book["designs"]:
+        s += (f"| {x['name']} | {x['file']} | {x['objective']} | {x['tag']} | {fmtc(x['selected_alpha'])} | "
+              f"{'fp64' if x.get('stored') else 'fp32-selected'} | {'yes' if 'k_' + x['name'] in res else 'no'} |\n")
+    for x in book["aliases"]:
+        s += (f"| {x['name']} | {x['file']} | {x['objective']} | {x['tag']} | {fmtc(x['selected_alpha'])} | fp64 | "
+              f"alias of {x['alias_of']} |\n")
+    if book["skipped"]:
+        s += "\nManifest entries not used:\n\n" + "".join(f"* {x['name']}: {x['reason']}\n" for x in book["skipped"])
+    if book.get("invalid_files"):
+        s += "\nFiles that are not 175 distinct sensor ids (not used): " + ", ".join(book["invalid_files"]) + "\n"
+    s += (f"\nRows: {len(K)}; designs with results (aliases included): {len(res)}; m_int at {nm} of {len(solved)} solved prefixes. Missing evaluations: {len(missing)}"
+          + (": " + ", ".join(missing[:20]) if missing else "") + ".\n")
+    open(f"{D}/README.md", "w").write(s)
+    print("error_vs_k rows", len(K), "missing", len(missing), "param errors", len(perr) // 2)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dir", default=O + "/sweeps")
@@ -633,8 +753,11 @@ def main():
                     help="round-1 sweeps directory (read only) whose runs are merged with those of --dir")
     ap.add_argument("--alpha", type=float, default=None,
                     help="velocity noise ratio of the directory (default: from the name ..._a<alpha>)")
+    ap.add_argument("--disp", action="store_true", help="displacement designs (sweep_specs.py --disp): error_vs_k only")
     a = ap.parse_args()
     D, B = a.dir, a.base_dir
+    if a.disp:
+        return collect_disp(D, a.alpha if a.alpha is not None else infer_alpha(D, {}))
     dirs = [B, D] if B else [D]
     res = {st: read_jsonl(sum([glob.glob(f"{d}/runs/{st}/results_g*.jsonl") for d in dirs], []))
            for st in ("window", "k", "random", "loss")}
@@ -646,14 +769,19 @@ def main():
     cont = read_continuation(B or D, perr)
     W = window_rows(res["window"], perr, inv, uq, vn)
     K = k_rows(res["k"], perr, inv, cont, vn)
-    R = random_rows(res["random"], perr)
+    stda, stda_src = read_stda([B, D], alpha)
+    R = random_rows(res["random"], perr, stda)
     L = loss_rows(res["loss"])
     write_csv(f"{D}/window_sweep.csv", W, WCOLS)
     write_csv(f"{D}/error_vs_k.csv", K, KCOLS)
-    write_csv(f"{D}/random_designs.csv", R, ["tag", "subset", "vel_noise_ratio"] + VALS + MINT)
+    write_csv(f"{D}/random_designs.csv", R, ["tag", "subset", "vel_noise_ratio"] + VALS + MINT + ["aoptimal"])
     write_csv(f"{D}/sensor_loss.csv", L, LCOLS)
-    P = placement(R, K, W, res["loss"])
-    pcols = ["tag", "design", "n_random"] + sum([[m, f"{m}_pct", f"{m}_z", f"{m}_n"] for m in VALS + MINT], []) + PREC
+    book = f"{D}/specs/fp64_designs.json"
+    f64x = {e["name"] for e in (json.load(open(book))["used"] if os.path.exists(book) else [])
+            if os.path.normpath(os.path.dirname(e["file"])).endswith("fp64_reselect/compare")}
+    P = placement(R, K, W, res["loss"], read_xeval_a([B, D], alpha), f64x)
+    pcols = (["tag", "design", "n_random"] + sum([[m, f"{m}_pct", f"{m}_z", f"{m}_n"] for m in VALS + MINT], []) + PREC
+             + ["aoptimal", "aoptimal_pct", "aoptimal_z", "aoptimal_n"])
     write_csv(f"{D}/random_placement.csv", P, pcols)
     json.dump({"window": W, "error_vs_k": K, "random": R, "random_placement": P, "sensor_loss": L,
                "continuation_check": [{"tag": t, "objective": o, "first_picks_from_scratch": c} for t, o, _, _, c in cont],

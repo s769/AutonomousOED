@@ -204,26 +204,43 @@ def loo_ranking(rows, tag, metric="aqoi"):
 FP64_KEYS = ("name", "stored", "file", "setup", "objective", "velocity", "alpha", "differs", "first_diff_k", "k_storage")
 
 
-def fp64_entries(path, objs=OBJS):
-    """Manifest entries usable in the sweeps: (used, skipped).  An entry is used when it ``differs`` from its
-    stored design and that stored design is a sweep network / base / error-vs-k design: objective in OBJS
-    (window networks and loss bases: in ``objs``), setup in the 4 pressure setups, velocity "none" (the P
-    design <obj>_<setup>) or "paired" at alpha = 1 (the _VP design of lagr_oed/designs; the alpha = 0.0154
-    re-selections of alpha0154/designs are not sweep designs).  Used entries get tag, seq (sensor ids in
-    selection order, column 1 of ``file``) and sha256 of ``file``."""
+def read_seq(path):
+    """Sensor ids (column 1) of a design file, in selection order; None if it is not BUDGET distinct ids."""
+    S = [int(x) for x in np.loadtxt(path, ndmin=2)[:, 0]]
+    return S if len(S) == BUDGET and len(set(S)) == BUDGET and all(0 <= c < N for c in S) else None
+
+
+def first_diff(S, T):
+    """First k (1-based) at which the two orders differ; None if identical."""
+    return next((i + 1 for i, (a, b) in enumerate(zip(S, T)) if a != b), None)
+
+
+def fp64_entries(path, objs=OBJS, designs=None):
+    """Manifest entries usable in the sweeps: (used, skipped).  An entry is used when it is not superseded, its
+    stored design is a sweep network / base / error-vs-k design (objective in OBJS, window networks and loss
+    bases in ``objs``; setup in the 4 pressure setups; velocity "none": the P design <obj>_<setup>, or "paired"
+    at alpha = 1: the _VP design of lagr_oed/designs; the alpha = 0.0154 re-selections are not sweep designs)
+    and its order differs from the stored design's (compared here with <designs>/<stored>.txt, not taken from
+    the manifest's "differs", which is about the sensor set).  scope "all": the sensor set differs (window,
+    error vs k, sensor loss); scope "order": same set, other order (error vs k, and the sensor-loss top-r
+    removals when the orders differ within the first max(R_LOSS) sensors).  Used entries get tag, seq (sensor
+    ids in selection order, column 1 of ``file``), sha256 of ``file``, scope and order_first_diff."""
     import hashlib
 
+    designs = designs or O + "/designs"
     used, skipped = [], []
     for e in json.load(open(path)):
         miss = [k for k in FP64_KEYS if k not in e]
         if miss:
             raise ValueError(f"{path}: entry {e.get('name')} lacks {miss}")
+        e = {**e, "setup": setup_of(e["setup"])[0]}  # the manifest may name the setup with or without _VP
         tag = e["setup"] + ("_VP" if e["velocity"] == "paired" else "")
         stored = os.path.basename(str(e["stored"]))
         stored = stored[:-4] if stored.endswith(".txt") else stored
-        why = None
-        if not e["differs"]:
-            why = "same order as the stored design (differs false)"
+        sha = hashlib.sha256(open(e["file"], "rb").read()).hexdigest() if os.path.isfile(e["file"]) else None
+        why, S, fd, scope = None, None, None, None
+        if e.get("superseded"):
+            why = "superseded"
         elif e["velocity"] not in ("none", "paired"):
             why = f"velocity {e['velocity']!r}"
         elif e["velocity"] == "paired" and (e["alpha"] is None or float(e["alpha"]) != 1.0):
@@ -232,21 +249,26 @@ def fp64_entries(path, objs=OBJS):
             why = f"objective {e['objective']} / setup {tag} not in the sweeps"
         elif stored != f"{e['objective']}_{tag}":
             why = f"stored design {e['stored']} is not {e['objective']}_{tag}"
-        if why is None:
-            S = [int(x) for x in np.loadtxt(e["file"], ndmin=2)[:, 0]]
-            if len(S) != BUDGET or len(set(S)) != BUDGET or not all(0 <= c < N for c in S):
-                why = f"{e['file']}: {len(S)} sensors ({len(set(S))} distinct), expected {BUDGET} distinct ids"
-        sha = hashlib.sha256(open(e["file"], "rb").read()).hexdigest() if os.path.isfile(e["file"]) else None
+        elif sha is None or (S := read_seq(e["file"])) is None:
+            why = f"{e['file']}: missing or not {BUDGET} distinct sensor ids"
+        else:
+            T = order(stored, designs)
+            fd = first_diff(S, T)
+            if fd is None:
+                why = "identical order to the stored design (nothing to add)"
+            else:
+                scope = "order" if sorted(S) == sorted(T) else "all"
         if why is not None:
             skipped.append({"name": e["name"], "reason": why, "sha256": sha})
             continue
-        used.append({**{k: e[k] for k in FP64_KEYS}, "tag": tag, "seq": S, "sha256": sha})
+        used.append({**{k: e[k] for k in FP64_KEYS}, "m_storage": e.get("m_storage"), "tag": tag, "seq": S,
+                     "sha256": sha, "scope": scope, "order_first_diff": fd})
     return used, skipped
 
 
 def fp64_meta(e):
     return {"precision": "fp64", "design": e["name"], "stored": e["stored"], "k_storage": e["k_storage"],
-            "first_diff_k": e["first_diff_k"]}
+            "first_diff_k": e["first_diff_k"], "m_storage": e.get("m_storage")}
 
 
 def fp64_window_designs(p, entries, objs=OBJS):
@@ -256,7 +278,7 @@ def fp64_window_designs(p, entries, objs=OBJS):
     for T in WINDOWS:
         for e in entries:
             pe, nt = e["setup"].split("_")
-            if pe != p or e["objective"] not in objs:
+            if pe != p or e["objective"] not in objs or e.get("scope", "all") != "all":
                 continue
             net, mode = f"{e['objective']}{nt[2:]}", ("PV" if e["velocity"] == "paired" else "P")
             out.append(design(f"w_{p}_T{T}_{mode}_f64_{net}", "window", f"{p}_nt{T}", e["seq"], mode == "PV",
@@ -274,12 +296,17 @@ def fp64_k_designs(tag, entries):
 
 def fp64_loss_designs(tag, entries, draws, objs=OBJS):
     """Sensor-loss bases f64_<obj>: the same draws (positions in the base's sorted sensor list) and the same
-    top-r rule (first r of its own greedy order) as the stored base."""
+    top-r rule (first r of its own greedy order) as the stored base.  Scope "order" (same sensor set): only the
+    intact base and the top-r removals, and only when the orders differ within the first max(R_LOSS) sensors."""
     out = []
     for e in entries:
         if e["tag"] == tag and e["objective"] in objs:
             m0 = {"study": "loss", "tag": tag, "base": e["objective"], **fp64_meta(e)}
-            out += loss_base(tag, f"f64_{e['objective']}", e["seq"], draws, m0, top=e["seq"])
+            ds = loss_base(tag, f"f64_{e['objective']}", e["seq"], draws, m0, top=e["seq"])
+            if e.get("scope", "all") == "order":  # same set: only the order-dependent removals (and the intact base)
+                ds = [d for d in ds if d["meta"]["kind"] in ("none", "top", "vfail_top")
+                      and e["order_first_diff"] <= max(R_LOSS)]
+            out += ds
     return out
 
 
@@ -298,14 +325,14 @@ def write_index(idx):
     return subsets, draws
 
 
-def main_fp64(out, manifest, objs, velocity_only):
+def main_fp64(out, manifest, objs, velocity_only, designs=None):
     """Specs of the fp64 additions only (the stored designs' runs stay in the round-1 directory), plus
     specs/fp64_designs.json (used and skipped entries).  Refuses to continue when a design file listed by an
     earlier prep has changed (its finished results would be skipped by eval_sets.py although stale)."""
     sp, idx = out + "/specs", out + "/index"
     os.makedirs(sp, exist_ok=True)
     os.makedirs(idx, exist_ok=True)
-    used, skipped = fp64_entries(manifest, objs)
+    used, skipped = fp64_entries(manifest, objs, designs)
     book = f"{sp}/fp64_designs.json"
     if os.path.exists(book):
         old = {e["name"]: e for e in json.load(open(book))["used"]}
@@ -361,6 +388,136 @@ def main_fp64(out, manifest, objs, velocity_only):
           f"in the specs" + (f", {len(seeded)} pressure-only ones to be seeded" if velocity_only else ""))
 
 
+# ---------------------------------------------------------------------------------------------
+# error vs k of the displacement-goal designs (adisp / ahist), each in its own setup
+DISP_OBJS = ("adisp", "ahist")
+
+
+def disp_name(stem):
+    """'ahist_lag_nt420_VP_vnr0.0154' -> (objective, tag, selected alpha) or None if not a displacement design."""
+    import re
+
+    m = re.match(r"^(adisp|ahist)_((?:eul|lag)_nt(?:256|420))(_VP)?(_vnr0\.0154)?$", stem)
+    if not m or (m.group(4) and not m.group(3)):
+        return None
+    return m.group(1), m.group(2) + (m.group(3) or ""), (0.0154 if m.group(4) else 1.0) if m.group(3) else None
+
+
+def disp_designs(dirs):
+    """{name: dict(file, objective, tag, selected_alpha, seq)} of the displacement designs in ``dirs`` (the
+    first directory holding a name wins), and the list of files that are not valid designs."""
+    import glob
+
+    out, bad = {}, []
+    for d in dirs:
+        for f in sorted(glob.glob(f"{d}/*.txt")):
+            stem = os.path.basename(f)[:-4]
+            nm = disp_name(stem)
+            if nm is None or stem in out:
+                continue
+            S = read_seq(f)
+            if S is None:
+                bad.append(f)
+                continue
+            out[stem] = {"file": f, "objective": nm[0], "tag": nm[1], "selected_alpha": nm[2], "seq": S}
+    return out, bad
+
+
+def disp_fp64(manifest, stored):
+    """adisp / ahist manifest entries (not superseded): (evaluate, aliases, skipped).  An entry whose order equals
+    its stored design's is an alias of it (rows copied by sweep_collect.py, not recomputed)."""
+    import hashlib
+
+    ev, al, sk = [], [], []
+    for e in json.load(open(manifest)) if manifest else []:
+        if e.get("objective") not in DISP_OBJS:
+            continue
+        sha = hashlib.sha256(open(e["file"], "rb").read()).hexdigest() if os.path.isfile(e["file"]) else None
+        if e.get("superseded"):
+            sk.append({"name": e["name"], "reason": "superseded", "sha256": sha})
+            continue
+        st = os.path.basename(str(e["stored"]))
+        st = st[:-4] if st.endswith(".txt") else st
+        paired = e["velocity"] == "paired"
+        sa = (float(e["alpha"]) if e["alpha"] is not None else None) if paired else None
+        if paired and sa == 0.0154 and not st.endswith("_vnr0.0154"):
+            st += "_vnr0.0154"
+        S = read_seq(e["file"]) if sha else None
+        tag = setup_of(e["setup"])[0] + ("_VP" if paired else "")
+        if S is None or tag not in TAGS or (paired and sa not in (1.0, 0.0154)):
+            sk.append({"name": e["name"], "reason": f"file {e['file']} / setup {tag} / alpha {e['alpha']} not usable",
+                       "sha256": sha})
+            continue
+        x = {"name": e["name"], "file": e["file"], "objective": e["objective"], "tag": tag, "selected_alpha": sa,
+             "seq": S, "sha256": sha, "stored": st, "k_storage": e.get("k_storage"), "m_storage": e.get("m_storage"),
+             "first_diff_k": e.get("first_diff_k")}
+        if st in stored and stored[st]["seq"] == S:
+            al.append({**x, "alias_of": st})
+        else:
+            x["note"] = "" if st in stored else f"stored design {st} not found"
+            ev.append(x)
+    return ev, al, sk
+
+
+def disp_meta(x, fp64):
+    m = {"study": "error_vs_k", "tag": x["tag"], "objective": x["objective"], "design": x["name"],
+         "selected_alpha": x["selected_alpha"], "file": x["file"]}
+    if fp64:
+        m.update(precision="fp64", stored=x["stored"], k_storage=x["k_storage"], m_storage=x["m_storage"],
+                 first_diff_k=x["first_diff_k"])
+    else:
+        m["precision"] = "fp32-selected"
+    return m
+
+
+def main_disp(out, dirs, manifest, velocity_only):
+    """Specs k_<tag>.json of the displacement designs (stored and fp64 re-selections), specs/disp_designs.json
+    (designs, aliases, skipped) and, with velocity_only, specs/seeded_names.txt (the pressure-only designs,
+    evaluated in the alpha = 0.0154 directory)."""
+    import glob
+    import hashlib
+
+    sp = out + "/specs"
+    os.makedirs(sp, exist_ok=True)
+    stored, bad = disp_designs(dirs)
+    ev, al, sk = disp_fp64(manifest, stored)
+    for nm, x in stored.items():
+        x.update(name=nm, sha256=hashlib.sha256(open(x["file"], "rb").read()).hexdigest())
+    book = f"{sp}/disp_designs.json"
+    if os.path.exists(book):
+        old = {x["name"]: x["sha256"] for x in json.load(open(book))["designs"] + json.load(open(book))["aliases"]}
+        now = list(stored.values()) + ev + al
+        changed = [x["name"] for x in now if x["name"] in old and old[x["name"]] != x["sha256"]]
+        if changed:
+            sys.exit(f"design files changed since the last prep: {changed}; remove their rows from {out}/runs first")
+    for f in glob.glob(f"{sp}/k_*.json"):
+        os.remove(f)
+    ds = [k_design(f"k_{nm}", x["tag"], x["seq"], disp_meta(x, False)) for nm, x in sorted(stored.items())]
+    ds += [k_design(f"k_{x['name']}", x["tag"], x["seq"], disp_meta(x, True)) for x in ev]
+    seeded = [d["name"] for d in ds if velocity_only and not d["meta"]["tag"].endswith("_VP")]
+    for tag in TAGS:
+        dd = [d for d in ds if d["meta"]["tag"] == tag and d["name"] not in seeded]
+        if dd:
+            with open(f"{sp}/k_{tag}.json.tmp", "w") as f:
+                json.dump({"setup": None, "s": 1e4, "designs": dd}, f)
+            os.replace(f"{sp}/k_{tag}.json.tmp", f"{sp}/k_{tag}.json")
+            print(f"k_{tag}", len(dd))
+    if velocity_only:
+        with open(f"{sp}/seeded_names.txt.tmp", "w") as f:
+            f.write("".join(x + "\n" for x in seeded))
+        os.replace(f"{sp}/seeded_names.txt.tmp", f"{sp}/seeded_names.txt")
+    strip = lambda x: {k: v for k, v in x.items() if k != "seq"}  # noqa: E731
+    rec = {"dirs": [os.path.abspath(d) for d in dirs], "manifest": os.path.abspath(manifest) if manifest else None,
+           "velocity_only": velocity_only, "designs": [strip(x) for x in stored.values()] + [strip(x) for x in ev],
+           "aliases": [{**strip(x), "meta": disp_meta(x, True)} for x in al], "skipped": sk, "invalid_files": bad}
+    with open(book + ".tmp", "w") as f:
+        json.dump(rec, f, indent=1)
+    os.replace(book + ".tmp", book)
+    print(f"displacement designs: {len(stored)} stored, {len(ev)} fp64 to evaluate, {len(al)} fp64 aliases, "
+          f"{len(sk)} skipped; {len(ds) - len(seeded)} evaluations in the specs"
+          + (f", {len(seeded)} pressure-only ones to be seeded" if velocity_only else ""))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
@@ -380,12 +537,20 @@ def main():
     ap.add_argument("--fp64-velocity-only", action="store_true",
                     help="with --fp64-manifest: only the velocity (paired) additions (the pressure-only ones do not "
                          "depend on alpha and are evaluated in one directory)")
+    ap.add_argument("--disp", nargs="+", default=None, metavar="DIR",
+                    help="error vs k of the displacement designs (adisp_* / ahist_*, P and _VP[_vnr0.0154]) found in "
+                         "these directories (first one wins), plus the adisp / ahist re-selections of --fp64-manifest "
+                         "(not superseded); writes ONLY specs/k_<tag>.json and specs/disp_designs.json")
     a = ap.parse_args()
     objs = tuple(a.objs.split(","))
     if a.fp64_manifest:
         if a.loo or a.loo_results:
             sys.exit("--fp64-manifest writes the fp64 additions only: no --loo / --loo-results")
-        return main_fp64(a.out, a.fp64_manifest, objs, a.fp64_velocity_only)
+        if a.disp:
+            return main_disp(a.out, a.disp, a.fp64_manifest, a.fp64_velocity_only)
+        return main_fp64(a.out, a.fp64_manifest, objs, a.fp64_velocity_only, a.designs)
+    if a.disp:
+        return main_disp(a.out, a.disp, None, a.fp64_velocity_only)
     loo_rows = None
     if a.loo_results:
         import glob
