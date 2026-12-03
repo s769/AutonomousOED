@@ -11,6 +11,7 @@
 #   sbatch frontier/04_xeval.sbatch                                  ALPHA=0.0154: all 8 setups (the pressure-only
 #                                                                    setups do not depend on alpha: done once here)
 #   sbatch --export=ALL,ALPHA=1 frontier/04_xeval.sbatch             the 4 velocity setups at alpha = 1
+#   sbatch -N 10 --export=ALL,XTAGS=lag_nt420_VP frontier/04_xeval.sbatch   one setup only (one job per setup)
 #   bash frontier/04_xeval.sbatch merge                              (login node, after all passes): fold the
 #                                                                    per-rank part files (--merge)
 # Designs: lagr_oed/designs/<obj>_<tag>.txt (the 48 greedy designs, adisp/ahist ones), uniform175 (ad hoc 175,
@@ -28,6 +29,9 @@ mkdir -p "$X/logs" "$AOED_RESULTS/logs"
 exec > >(tee -a "$AOED_RESULTS/logs/04_xeval_a${ALPHA}_${STAGE}_${SLURM_JOB_ID:-login}.log") 2>&1
 TAGS="eul_nt420_VP lag_nt420_VP eul_nt256_VP lag_nt256_VP"
 [ "$ALPHA" = 0.0154 ] && TAGS="eul_nt420 lag_nt420 eul_nt256 lag_nt256 $TAGS"
+# XTAGS restricts a pass to some setups, so that the setups can run as separate jobs side by side (the output and
+# part files are per setup; never run two jobs on the same setup and alpha at once).  The merge stage takes all.
+[ "$STAGE" != merge ] && TAGS=${XTAGS:-$TAGS}
 OBJS="doptimal qoi aqoi aoptimal adisp ahist"
 EXTRA=()
 for f in "$O"/designs/*_VP_vnr*.txt; do EXTRA+=(--design "$(basename "$f" .txt)=$f"); done
