@@ -21,6 +21,13 @@
 #                                                  as frontier/07_param_error.sbatch does for round 1)
 #   bash   frontier/13_mixed_fp64.sbatch collect   (login node): round-1 rows + new rows with a precision column,
 #                                                  summary.md, README.md
+# Switches of prep (default off, so the fp64 part can run first; prep again with them later only adds groups):
+#   DISP=1   the stored displacement designs adisp_<tag>, ahist_<tag> (pressure only) and the paired ones selected at
+#            this alpha (adisp/ahist_<tag>_VP from results/disp_goal at alpha 1, _VP_vnr0.0154 at 0.0154) as A/B bases,
+#            same branch set, plus their fp64 re-selections from the manifest (make_specs.py --disp-bases)
+#   VONLY=1  group V_full600, velocity channels only (no pressure), Eulerian setups only (make_specs.py
+#            --velocity-only); run it with GSEL=V
+# GSEL=A | B | V, or GREGEX=<python regex on group names>, restricts the bases stage.
 # Manifest: AOED_FP64_MANIFEST (default $AOED_RESULTS/fp64_reselect2/manifest.json).  After the manifest grows, prep
 # and bases again compute only the new groups (run_study.py skips finished branches).
 # Output: $OUT2/mixed_obs2_a<alpha>/{specs,runs,logs,param_errors_f*.json,mixed_obs_results.csv,summary.md,README.md}
@@ -35,6 +42,7 @@ SETUPS=${SETUPS:-"eul_nt420 lag_nt420 eul_nt256 lag_nt256"}
 MAN=${AOED_FP64_MANIFEST:-$AOED_RESULTS/fp64_reselect2/manifest.json}
 OUT2=${OUT2:-$AOED_RESULTS}
 MAXD=${MAXD:-1500}
+O=$AOED_DATA_ROOT/files/lagr_oed
 mkdir -p "$AOED_RESULTS/logs"
 exec > >(tee -a "$AOED_RESULTS/logs/13_mixed_fp64_${STAGE}_${SLURM_JOB_ID:-login}.log") 2>&1
 NOMPI="env AOED_NO_MPI_PREIMPORT=1 python -u"
@@ -46,9 +54,12 @@ if [ "$STAGE" = prep ]; then
     cp -p "$MAN" "$M2/manifest_used.json.tmp" && mv "$M2/manifest_used.json.tmp" "$M2/manifest_used.json"
     for t in $SETUPS; do
       # the round-1 options (frontier/03_mixed.sbatch prep): same base objectives and branch rules
+      ext=()
+      [ "${DISP:-0}" = 1 ] && ext+=(--disp-bases $a --disp-dirs "$O/designs,$AOED_RESULTS/disp_goal/designs")
+      [ "${VONLY:-0}" = 1 ] && [ "${t#eul_}" != "$t" ] && ext+=(--velocity-only)
       $NOMPI mixed_obs/make_specs.py $t --out "$M2/specs/study_$t.json" --with-a600 --b600-budget 600 \
         --n-random-600 3 --suffix-600 _n600 --base-objs doptimal,aqoi,qoi,aoptimal --goal-d-all \
-        --fp64-manifest "$MAN" --fp64-only || exit 1
+        --fp64-manifest "$MAN" --fp64-only "${ext[@]}" || exit 1
       $NOMPI frontier/tools/fp64_round2.py check-mixed --spec "$M2/specs/study_$t.json" --runs "$M2/runs/$t" || exit 1
     done
   done
@@ -66,7 +77,8 @@ rs() {  # rs ALPHA SETUP NODES GROUPS
 }
 
 if [ "$STAGE" = bases ]; then
-  case ${GSEL:-all} in A) gsel='^A_';; B) gsel='^B_';; *) gsel='.';; esac
+  case ${GSEL:-all} in A) gsel='^A_';; B) gsel='^B_';; V) gsel='^V_';; *) gsel='.';; esac
+  gsel=${GREGEX:-$gsel}   # e.g. GREGEX='^A_(f64_)?(adisp|ahist)_' for the displacement bases only
   for a in $ALPHAS; do
     for t in $SETUPS; do
       sp=$OUT2/mixed_obs2_a$a/specs/study_$t.json

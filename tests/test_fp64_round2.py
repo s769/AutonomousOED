@@ -92,6 +92,7 @@ def test_specs_with_manifest(fake_data, tmp_path):
     man2 = [dict(man[0], stored=f"qoi_{TAG}")]
     assert [g["name"] for g in ms.specs(TAG, fp64_manifest=man2, fp64_only=True, **kw)["groups"]] == \
         [g["name"] for g in new]
+    assert ms.specs(TAG, fp64_manifest=[dict(man[0], superseded=True)], fp64_only=True, **kw)["groups"] == []
     sup = [dict(man[0], differs=False), man[0]]  # the later entry of a name wins
     assert len(ms.specs(TAG, fp64_manifest=sup, fp64_only=True, **kw)["groups"]) == 2
     assert ms.specs(TAG, fp64_manifest=sup[::-1], fp64_only=True, **kw)["groups"] == []
@@ -159,6 +160,7 @@ def test_cert_and_xeval_plans(fake_data, tmp_path):
         ("prefix", "0.0154", "doptimal_lag_nt420_VP"), ("stride5", "0.0154", "doptimal_lag_nt420_VP"),
         ("relax", "0.0154", "doptimal_lag_nt420_VP"), ("udescent", "0.0154", "doptimal_lag_nt420_VP"),
         ("prefix", "1", "doptimal_eul_nt420")]
+    assert r2.dedupe([man[0], dict(man[0], superseded=True, file="x")]) == [man[0]]  # superseded entries skipped
     t = [(task, a, sn) for task, a, sn, _ in r2.cert_tasks(man)]
     assert t == [("prefix", "1", "doptimal_eul_nt420"), ("prefix", "1", "doptimal_eul_nt420_VP"),
                  ("stride5", "0.0154", "doptimal_lag_nt256_VP"), ("relax", "0.0154", "doptimal_lag_nt256_VP"),
@@ -183,3 +185,30 @@ def test_cert_and_xeval_plans(fake_data, tmp_path):
     dst = tmp_path / "copy" / "a.txt"
     assert r2.stage_copy(str(f), str(dst)) == "new" and r2.stage_copy(str(f), str(dst)) == "same"
     assert r2.stage_copy(str(g), str(dst)) == "changed" and r2.read_order(str(dst)) == r2.read_order(str(f))
+
+
+def test_disp_bases_and_velocity_only(fake_data, tmp_path):
+    rng = np.random.default_rng(5)
+    d1, d2 = fake_data / "designs", tmp_path / "disp_goal"
+    d2.mkdir()
+    for d, nm in ((d1, f"adisp_{TAG}"), (d2, f"ahist_{TAG}"), (d2, f"ahist_{TAG}_VP"), (d1, f"adisp_{TAG}_VP_vnr0.0154"),
+                  (d2, f"ahist_{TAG}_VP_vnr0.0154")):
+        np.savetxt(d / f"{nm}.txt", rng.choice(N, 175, replace=False)[:, None], fmt="%d")
+    kw = dict(base_objs=("doptimal", "aqoi", "qoi", "aoptimal"), goal_d_all=True, fp64_manifest=[], fp64_only=True)
+    names = lambda sp: [g["name"] for g in sp["groups"]]  # noqa: E731
+    assert names(ms.specs(TAG, disp_alpha=1, disp_dirs=[str(d1), str(d2)], **kw)) == [
+        f"{m}_{b}" for b in (f"adisp_{TAG}", f"ahist_{TAG}", f"ahist_{TAG}_VP") for m in "AB"]
+    f = tmp_path / "f.txt"
+    np.savetxt(f, rng.choice(N, 175, replace=False)[:, None], fmt="%d")
+    man = [entry(f"f64_ahist_{TAG}_VP_vnr0.0154", f"ahist_{TAG}_VP_vnr0.0154", str(f), velocity="paired", alpha=0.0154)]
+    sp = ms.specs(TAG, disp_alpha=0.0154, disp_dirs=[str(d1), str(d2)], **dict(kw, fp64_manifest=man))
+    assert names(sp) == [f"{m}_{b}" for b in (f"adisp_{TAG}", f"ahist_{TAG}", f"adisp_{TAG}_VP_vnr0.0154",
+                                              f"ahist_{TAG}_VP_vnr0.0154", f"f64_ahist_{TAG}_VP_vnr0.0154")
+                         for m in "AB"]
+    g = {x["name"]: x for x in sp["groups"]}
+    assert [b["name"] for b in g[f"A_f64_ahist_{TAG}_VP_vnr0.0154"]["branches"]] == \
+        [b["name"] for b in g[f"A_ahist_{TAG}_VP_vnr0.0154"]["branches"]]
+    v = ms.specs(TAG, velocity_only=True, **kw)["groups"]
+    assert [x["name"] for x in v] == ["V_full600"] and v[0]["forced"] == [] and min(v[0]["columns"]) == N
+    assert [b["name"] for b in v[0]["branches"]] == ["gV_doptimal", "gV_aqoi", "gV_qoi", "geo", "rand0", "rand1", "rand2"]
+    assert all(c >= N for b in v[0]["branches"] for c in b.get("forced", b.get("candidates")))

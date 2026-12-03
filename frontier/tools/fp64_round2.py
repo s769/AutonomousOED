@@ -5,7 +5,8 @@
 The manifest (default $AOED_FP64_MANIFEST, else $AOED_RESULTS/fp64_reselect2/manifest.json) is a json list of
 entries {name (f64_<stored name>), stored (design file path or bare name), file (one sensor id per line, column 1,
 selection order), setup, objective, velocity ("none" | "paired"), alpha (1, 0.0154 or null), differs,
-first_diff_k, k_storage, route, machine}.
+first_diff_k, k_storage, m_storage, route, machine, superseded}.  Entries with superseded true are skipped; of
+several entries with one name the last one is used.
 
     python frontier/tools/fp64_round2.py standin --out MANIFEST     stand-in from round 1 (fp64_reselect/compare, vp)
     python frontier/tools/fp64_round2.py check-mixed --spec SPEC --runs RUNS/<setup>
@@ -67,6 +68,7 @@ def load_manifest(path):
 def dedupe(man):
     """One entry per name: a later entry supersedes an earlier one of the same name (the manifest lists every fp64
     design on Orion, e.g. a round-2 re-selection on fp64-stored K after the round-1 one; fp64_reselect2.py)."""
+    man = [e for e in man if not e.get("superseded")]  # superseded entries are skipped (manifest key)
     last = {e["name"]: i for i, e in enumerate(man)}
     return [e for i, e in enumerate(man) if last[e["name"]] == i]
 
@@ -190,8 +192,11 @@ def cmd_readme_mixed(a):
     M2 = a.dir
     cnt = mixed_counts(f"{M2}/specs", f"{M2}/runs")
     rows = list(csv.DictReader(open(f"{M2}/mixed_obs_results.csv")))
-    n1 = sum(1 for r in rows if not r["base"].startswith("f64_"))
-    n2 = len(rows) - n1
+    new_groups = set()
+    for f in glob.glob(f"{M2}/specs/study_*.json"):
+        new_groups |= {g["name"] for g in json.load(open(f))["groups"]}
+    n2 = sum(1 for r in rows if r["group"] in new_groups)
+    n1 = len(rows) - n2
     used = sorted({b for v in cnt.values() for b in v[3]})
     L = [f"# Mixed pressure / velocity study, round 2 (alpha = {a.alpha})", "",
          "Round 1 (`../mixed_obs_a%s/`, read only) plus base groups built on the fp64 re-selections of the stored "
@@ -208,6 +213,16 @@ def cmd_readme_mixed(a):
          "| setup | fp64 bases | groups | branches | branches finished |", "|---|---|---|---|---|"]
     for t, (ng, nb, nd, bases) in cnt.items():
         L.append(f"| {t} | {', '.join(bases) or '-'} | {ng} | {nb} | {nd} |")
+    disp = sorted({g for g in new_groups if g.split("_", 1)[1].startswith(("adisp_", "ahist_", "f64_adisp_",
+                                                                             "f64_ahist_"))})
+    if disp:
+        L += ["", f"Displacement-design bases (switch DISP=1): {len(disp)} groups ({', '.join(disp)}): the stored "
+              "adisp / ahist designs (pressure-only ones at both alphas; paired ones selected at this alpha, "
+              "`_VP` at alpha 1, `_VP_vnr0.0154` at 0.0154) and their fp64 re-selections, same branch set."]
+    if "V_full600" in new_groups:
+        L += ["", "Velocity only (switch VONLY=1): group `V_full600`, velocity channels only, no pressure "
+              "(greedy D / goal A / goal D, geo, rand0..2), Eulerian setups only: without pressure the designs do "
+              "not depend on the pressure type; the n_v = 600 end point is B0 (round 1)."]
     L += ["", "Velocity designs re-selected at alpha = 0.0154 (stored in `lagr_oed/alpha0154/designs`) are not "
           "bases here: round 1 used the alpha = 1 `_VP` designs as bases at both alpha values.", "",
           "## Tables", "",
@@ -228,7 +243,7 @@ def cmd_readme_mixed(a):
             continue
         if not any(b == e["name"] for b in used):
             notrun.append(f"* `{e['name']}` (stored `{stored_name(e)}`): not a round-1 base of this study")
-    missing = [r["config"] for r in rows if r["base"].startswith("f64_") and r["m_int_rel_err_noisy"] in ("", None)]
+    missing = [r["config"] for r in rows if r["group"] in new_groups and r["m_int_rel_err_noisy"] in ("", None)]
     L += notrun or ["* every differing manifest design that is a round-1 base was added"]
     unfinished = sum(v[1] - v[2] for v in cnt.values())
     if unfinished:

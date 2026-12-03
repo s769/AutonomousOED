@@ -22,6 +22,9 @@ Group B_full600: velocity at all 600 eliminated exactly (velocity_cond.py), pres
 greedy bases of this spec (O/designs/<obj>_<tag>[_VP].txt, obj in --base-objs), the groups A_<name> and B_<name>
 (name = the entry's "name", f64_<stored name>) with the base read from the entry's "file" and the branch set of
 the stored counterpart; --fp64-only keeps only these groups.  Without --fp64-manifest the output is unchanged.
+--disp-bases ALPHA (round 2): the stored displacement designs adisp_<tag>, ahist_<tag> and the paired ones selected
+at ALPHA (adisp/ahist_<tag>_VP at alpha 1, _VP_vnr0.0154 at 0.0154) as further A/B bases, same branch set, plus
+their fp64 re-selections from the manifest.  --velocity-only: group V_full600 (velocity channels only, no pressure).
 """
 import argparse
 import json
@@ -95,27 +98,30 @@ def stored_name(entry):
 
 
 def fp64_bases(manifest, base_names, designs=None):
-    """[(fp64 name, stored base name, design file)] of the manifest entries that differ from a round-1 base in base_names.
-    A stored path must be the base file O/designs/<base>.txt itself (e.g. the alpha = 0.0154 _VP re-selections
-    in alpha0154/designs are not bases of this study); a bare stored name of a velocity design must have alpha 1
-    or none."""
+    """[(fp64 name, stored base name, design file)] of the manifest entries that differ from a base in base_names
+    (a list of names, files O/designs/<name>.txt, or a dict name -> design file).  A stored path must be that base
+    file itself (e.g. the alpha = 0.0154 _VP re-selections in alpha0154/designs are not round-1 bases); a bare
+    stored name of a velocity design must have alpha 1 or none, unless the name carries the _vnr suffix itself
+    (then it matches only a base of that name).  Superseded entries are skipped; of one name the later entry wins."""
     designs = designs or O + "/designs"
-    last = {e["name"]: i for i, e in enumerate(manifest)}  # a later entry of the same name supersedes an earlier one
+    files = base_names if isinstance(base_names, dict) else {b: f"{designs}/{b}.txt" for b in base_names}
+    manifest = [e for e in manifest if not e.get("superseded")]
+    last = {e["name"]: i for i, e in enumerate(manifest)}
     out = []
     for e in (e for i, e in enumerate(manifest) if last[e["name"]] == i):
         if not e.get("differs"):
             continue
         sn = stored_name(e)
-        if sn not in base_names:
+        if sn not in files:
             continue
         st = str(e["stored"])
         if st.endswith(".txt"):
-            if os.path.realpath(st) != os.path.realpath(f"{designs}/{sn}.txt"):
+            if os.path.realpath(st) != os.path.realpath(files[sn]):
                 continue
-        elif e.get("velocity", "none") != "none" and e.get("alpha") not in (None, 1, 1.0):
+        elif e.get("velocity", "none") != "none" and e.get("alpha") not in (None, 1, 1.0) and "_vnr" not in sn:
             continue
         name = str(e["name"])
-        if not name.replace("_", "").replace(".", "").isalnum() or name in base_names or "__" in name:
+        if not name.replace("_", "").replace(".", "").isalnum() or name in files or "__" in name:
             raise ValueError(f"manifest name {name!r} cannot be used as a base name")
         out.append((name, sn, str(e["file"])))
     if len({n for n, _, _ in out}) != len(out):
@@ -123,8 +129,40 @@ def fp64_bases(manifest, base_names, designs=None):
     return out
 
 
+def disp_base_files(tag, alpha, dirs):
+    """Stored displacement designs used as bases at velocity noise ratio alpha (round 2, --disp-bases):
+    adisp_<tag>, ahist_<tag> (pressure only, both alphas) and the paired ones selected at this alpha:
+    <obj>_<tag>_VP (alpha 1) or <obj>_<tag>_VP_vnr0.0154.  The first directory in dirs holding the file wins;
+    a design not found (or shorter than 175) is left out.  {base name: file}."""
+    names = [f"{o}_{tag}" for o in ("adisp", "ahist")]
+    sfx = "_VP" if float(alpha) == 1.0 else f"_VP_vnr{float(alpha):g}"
+    names += [f"{o}_{tag}{sfx}" for o in ("adisp", "ahist")]
+    out = {}
+    for nm in names:
+        for d in dirs:
+            f = f"{d}/{nm}.txt"
+            if os.path.exists(f) and len(np.loadtxt(f, ndmin=2)) >= 175:
+                out[nm] = f
+                break
+    return out
+
+
+def velocity_only_group(budget=175, n_random=3, objs=("doptimal", "aqoi", "qoi")):
+    """Velocity only, no pressure: greedy velocity channels on the full 600 network (gV_<obj>), geographic and
+    random orders; channels 600 + j.  K = (I + s Gamma_red) (x) I_nt, so the designs depend on the window and
+    alpha but not on the pressure type."""
+    full = np.arange(N)
+    V = lambda lst: [N + int(j) for j in lst]  # noqa: E731
+    br = [{"name": f"gV_{o}", "objective": o, "candidates": V(full), "budget": budget} for o in objs]
+    br += [{"name": "geo", "forced": V(geo_order(full)[:budget])}]
+    br += [{"name": f"rand{r}", "forced": V(rand_order(full, r)[:budget])} for r in range(n_random)]
+    return {"name": "V_full600", "base": "full600", "columns": V(full), "forced": [],
+            "prefixes": sorted(set(PREFIXES + [budget])), "branches": br}
+
+
 def specs(tag, with_a600=False, b600_budget=300, base_objs=("doptimal", "aqoi"), goal_d_all=False, n_random_600=1,
-          suffix_600="", fp64_manifest=None, fp64_only=False):
+          suffix_600="", fp64_manifest=None, fp64_only=False, disp_alpha=None, disp_dirs=None, velocity_only=False,
+          vonly_budget=175):
     """Defaults reproduce the original study.  Extensions (frontier/README.md, study 3): more design bases
     (base_objs, e.g. + qoi, aoptimal), the goal-D rule for every base (goal_d_all), the full-600 branches to
     b600_budget channels with n_random_600 random orders; suffix_600 is appended to the full-600 branch names
@@ -151,6 +189,26 @@ def specs(tag, with_a600=False, b600_budget=300, base_objs=("doptimal", "aqoi"),
                 g["counterpart"] = sname
                 g["precision"] = "fp64"
             fp64_groups += gs
+    extra = []
+    if disp_alpha is not None:  # round 2: displacement designs (and their fp64 re-selections) as bases
+        dfiles = disp_base_files(tag, disp_alpha, disp_dirs or [O + "/designs"])
+        dorder = {b: [int(x) for x in np.loadtxt(f, ndmin=2)[:, 0]][:175] for b, f in dfiles.items()}
+        for bname, base in dorder.items():
+            gs = base_groups(bname, base, objs=objs_of(bname))
+            for g in gs:
+                g["precision"] = "fp32-selected"
+            extra += gs
+        for fname, sname, path in (fp64_bases(fp64_manifest, dfiles) if fp64_manifest is not None else []):
+            base = [int(x) for x in np.loadtxt(path, ndmin=2)[:, 0]][:175]
+            if len(base) != 175 or len(set(base)) != 175 or not set(base) <= set(range(N)):
+                raise ValueError(f"{path}: not a 175-sensor design")
+            gs = base_groups(fname, base, objs=objs_of(sname))
+            for g in gs:
+                g["counterpart"] = sname
+                g["precision"] = "fp64"
+            extra += gs
+    if velocity_only:
+        extra.append(velocity_only_group(budget=vonly_budget, objs=("doptimal", "aqoi", "qoi")))
     full = list(range(N))
     pre600 = sorted(set(PREFIXES + [300, b600_budget]))
     x = suffix_600
@@ -173,7 +231,7 @@ def specs(tag, with_a600=False, b600_budget=300, base_objs=("doptimal", "aqoi"),
                        + [{"name": b["name"], "forced": [N + j for j in b["forced"]]} for b in rands]})
     if fp64_only:
         groups = []
-    return {"setup": tag, "groups": groups + fp64_groups}
+    return {"setup": tag, "groups": groups + fp64_groups + extra}
 
 
 if __name__ == "__main__":
@@ -189,13 +247,25 @@ if __name__ == "__main__":
     ap.add_argument("--goal-d-all", action="store_true", help="goal-D (qoi) subset rule for every base")
     ap.add_argument("--fp64-manifest", default=None,
                     help="round 2: add the fp64 re-selections of the stored bases (json list, see the module doc)")
-    ap.add_argument("--fp64-only", action="store_true", help="with --fp64-manifest: only the fp64 base groups")
+    ap.add_argument("--fp64-only", action="store_true",
+                    help="with --fp64-manifest: no round-1 groups (fp64 bases, and the --disp-bases / --velocity-only "
+                         "groups if asked for)")
+    ap.add_argument("--disp-bases", type=float, default=None, metavar="ALPHA",
+                    help="round 2: add the stored adisp / ahist designs as bases (paired ones selected at ALPHA) and, "
+                         "with --fp64-manifest, their fp64 re-selections")
+    ap.add_argument("--disp-dirs", default=None, help="comma list of design directories searched for --disp-bases "
+                    "(default O/designs)")
+    ap.add_argument("--velocity-only", action="store_true",
+                    help="add group V_full600: velocity channels only (greedy D / goal A / goal D, geo, random)")
+    ap.add_argument("--vonly-budget", type=int, default=175)
     a = ap.parse_args()
     if a.fp64_only and not a.fp64_manifest:
         ap.error("--fp64-only needs --fp64-manifest")
     sp = specs(a.tag, with_a600=a.with_a600, b600_budget=a.b600_budget, base_objs=tuple(a.base_objs.split(",")),
                goal_d_all=a.goal_d_all, n_random_600=a.n_random_600, suffix_600=a.suffix_600,
-               fp64_manifest=load_manifest(a.fp64_manifest) if a.fp64_manifest else None, fp64_only=a.fp64_only)
+               fp64_manifest=load_manifest(a.fp64_manifest) if a.fp64_manifest else None, fp64_only=a.fp64_only,
+               disp_alpha=a.disp_bases, disp_dirs=a.disp_dirs.split(",") if a.disp_dirs else None,
+               velocity_only=a.velocity_only, vonly_budget=a.vonly_budget)
     if a.groups:
         keep = a.groups.split(",")
         sp["groups"] = [g for g in sp["groups"] if g["name"] in keep]

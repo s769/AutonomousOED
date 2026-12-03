@@ -47,12 +47,14 @@ def describe(group, branch, tag):
         rule = RULE.get(name, name)
     if mode == "A":
         return base, f"all {base}", rule, rule
+    if mode == "V":  # velocity only (make_specs.py --velocity-only): no pressure
+        return base, "none", rule, rule
     return base, rule, f"all {base}", rule
 
 
 def precision_of(base, group, manifest):
     """(precision, k_storage, counterpart) of a base (collect.py --manifest)."""
-    by_name = {e["name"]: e for e in manifest}
+    by_name = {e["name"]: e for e in manifest if not e.get("superseded")}  # the later entry of a name wins
     if base in by_name or base.startswith("f64_"):
         e = by_name.get(base, {})
         st = str(e.get("stored", ""))

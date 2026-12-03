@@ -41,12 +41,13 @@ def main():
         g = r["group"]
         if g == "B0":
             ends[r["setup"]][("B", 0)] = r
+            ends[r["setup"]][("V", 600)] = r  # velocity at all 600, no pressure: end point of the V_ sweeps
             continue
         if g == "B_full600_all":
             ends[r["setup"]][("B", 600)] = ends[r["setup"]][("A", 600)] = r
             continue
         mode, base = g.split("_", 1)
-        n = int(r["n_v"]) if mode == "A" else int(r["n_p"])
+        n = int(r["n_v"]) if mode in ("A", "V") else int(r["n_p"])
         if (a.base and base != a.base) or (a.mode and mode != a.mode):
             continue
         sweeps[(r["setup"], mode, base, r["branch"])][n] = r
@@ -83,12 +84,15 @@ def main():
     for key, title in metrics:
         out.append(f"\n## {title} (`{key}`)\n")
         for setup in sorted({k[0] for k in sweeps}):
-            for mode in ("A", "B"):
+            for mode in ("A", "B", "V"):
                 ks = sorted(k for k in sweeps if k[0] == setup and k[1] == mode)
                 if not ks:
                     continue
-                hdr = "n_v" if mode == "A" else "n_p"
-                out.append(f"\n### {setup}, {'pressure everywhere, velocity at n_v base sensors' if mode == 'A' else 'velocity everywhere, pressure at n_p base sensors'}\n")
+                hdr = "n_p" if mode == "B" else "n_v"
+                title = {"A": "pressure everywhere, velocity at n_v base sensors",
+                         "B": "velocity everywhere, pressure at n_p base sensors",
+                         "V": "velocity only (no pressure), velocity at n_v sensors"}[mode]
+                out.append(f"\n### {setup}, {title}\n")
                 ns = sorted({n for k in ks for n in sweeps[k]} & set(GRID))
                 table(out, key, ks, ns, hdr, prec)
     fp64 = sorted(b for b, (p, _) in pinfo.items() if p == "fp64")
