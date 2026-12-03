@@ -51,6 +51,56 @@ def _write_demo_progress(checkpoint_file, k, budget, phase, order=None):
 # the sensor count, so keep each triangular solve at this size.
 _SOLVE_BLOCK = 8192
 
+# Diagnostic / repair switches (round 2, frontier/tools/fp32_goal_bias.py); all default off = unchanged behaviour.
+#   AOED_SS_SYNC_PINNED_H=1  before the host refills the single pinned H buffer for the next candidate, wait until
+#                            the previous candidate's non-blocking H2D copy from it has run (that copy is queued on
+#                            the candidate's stream and the loop does not otherwise wait for it)
+#   AOED_SS_GOAL_F64=1       goal D (qoi): -log|I - A_inv M|, M = (s H)^T K^-1 (s H),
+#                            in fp64 arithmetic on the fp32-stored factor and H (column chunks; no fp64 copy of L)
+#                            (M symmetrised; compute_goal_score uses H^T X as it comes); A_inv used in fp64 as read
+#   AOED_SS_DUMP_SCORES=DIR  write every rank's candidate scores of every step to DIR/step<k>_r<rank>.npz
+_SYNC_PINNED_H = os.environ.get("AOED_SS_SYNC_PINNED_H", "0") == "1"
+_GOAL_F64 = os.environ.get("AOED_SS_GOAL_F64", "0") == "1"
+_DUMP_SCORES = os.environ.get("AOED_SS_DUMP_SCORES") or None
+_GOAL_F64_COLS = 1024
+
+
+def _dump_scores(step, rank, cands, scores):
+    os.makedirs(_DUMP_SCORES, exist_ok=True)
+    path = os.path.join(_DUMP_SCORES, f"step{step}_r{rank}.npz")
+    np.savez(path + ".tmp.npz", cand=cands.detach().cpu().numpy().astype(np.int64),
+             score=scores.detach().double().cpu().numpy())
+    os.replace(path + ".tmp.npz", path)
+
+
+def goal_score_f64(L_temp, H_temp, A_inv_f64, r_sq, temp_size):
+    """compute_goal_score with the solve and the accumulation in fp64 arithmetic (AOED_SS_GOAL_F64): the
+    factor and H stay in their (fp32) storage.  Column chunk by column chunk of H: X_c = K^-1 (s H_c) by the two
+    triangular solves of select_velocity (fp64 arithmetic, panels of L cast on the fly), then
+    M[:, c] = (s H)^T X_c accumulated in fp64 over row panels of H.  Extra GPU memory: one fp64 chunk of X and
+    one fp64 panel of L or H (~2 GB at 420 s, k = 175).  Same rejection rules as compute_goal_score."""
+    from select_velocity import solve_lower_, solve_lower_t_
+
+    f64 = torch.float64
+    L = L_temp[:temp_size, :temp_size]
+    H = H_temp[:temp_size, :]
+    nq = H.shape[1]
+    M = torch.zeros((nq, nq), dtype=f64, device=H.device)
+    for j0 in range(0, nq, _GOAL_F64_COLS):
+        j1 = min(nq, j0 + _GOAL_F64_COLS)
+        X = H[:, j0:j1].to(f64).mul_(r_sq)
+        solve_lower_t_(L, solve_lower_(L, X, cols=False))
+        for r0 in range(0, temp_size, _SOLVE_BLOCK):
+            r1 = min(temp_size, r0 + _SOLVE_BLOCK)
+            M[:, j0:j1].addmm_(H[r0:r1].to(f64).mul_(r_sq).T, X[r0:r1])
+        del X
+    M = 0.5 * (M + M.T)
+    M_inner = torch.eye(nq, dtype=f64, device=H.device) - A_inv_f64 @ M
+    sign, logabsdet = torch.linalg.slogdet(M_inner)
+    if sign <= 0 or logabsdet > 1e-6:
+        return torch.tensor(float("-inf"), device=H.device, dtype=L_temp.dtype)
+    return -(sign * logabsdet).to(dtype=L_temp.dtype)
+
 
 def apply_lower_solve(factor, rhs, panel_storage):
     """Solve L Y = rhs in place, one panel at a time.
@@ -688,6 +738,8 @@ def main():
             identity_nq = torch.eye(Nq_dim, device=device, dtype=compute_dtype)
             # Persistent fp64 scratch for slogdet (no per-candidate .double() allocs)
             A_inv_f64 = A_inv.double()
+            if _GOAL_F64:  # the fp64 goal term takes A_inv as read (not rounded to the storage dtype first)
+                A_inv_f64 = torch.from_numpy(A_inv_np).to(device=device, dtype=torch.float64)
             identity_f64 = torch.eye(Nq_dim, device=device, dtype=torch.float64)
             M_core_f64 = torch.empty(
                 (Nq_dim, Nq_dim), device=device, dtype=torch.float64
@@ -1127,6 +1179,7 @@ def main():
             failure_count_gpu = [
                 torch.tensor([0], dtype=torch.int32, device=device) for _ in range(2)
             ]
+            h_copied = [None]  # AOED_SS_SYNC_PINNED_H: event after the last H2D copy from pinned_H[0]
 
             si_read_plan = []
             si_slab_np = None
@@ -1178,6 +1231,10 @@ def main():
                     loader.start_async(c + 1, buf_idx=next_b, before_load=before_load)
 
                 if grow_L:
+                    if _SYNC_PINNED_H and h_copied[0] is not None:
+                        # the previous candidate's H2D copy from pinned_H[0] is queued on its stream and may not
+                        # have run yet: wait for it before the host overwrites the buffer
+                        h_copied[0].synchronize()
                     fill_h_submatrix_pinned(
                         B_np, Nt, S_indices, i, pinned_H[0].numpy()
                     )
@@ -1244,7 +1301,18 @@ def main():
                         H_temp_bufs[q][:temp_size, :].copy_(
                             pinned_H[q][:temp_size, :], non_blocking=True
                         )
-                        if args.objective == "qoi":
+                        if _SYNC_PINNED_H and device.type == "cuda":
+                            h_copied[0] = torch.cuda.Event()
+                            h_copied[0].record(streams[curr_b])
+                        if args.objective == "qoi" and _GOAL_F64:
+                            current_score = goal_score_f64(
+                                L_temp_bufs[q],
+                                H_temp_bufs[q],
+                                A_inv_f64,
+                                args.r_sq,
+                                temp_size,
+                            )
+                        elif args.objective == "qoi":
                             current_score = compute_goal_score(
                                 L_temp_bufs[q],
                                 H_temp_bufs[q],
@@ -1280,6 +1348,9 @@ def main():
             loader.wait()
             if device.type == "cuda":
                 torch.cuda.synchronize()
+            h_copied[0] = None
+            if _DUMP_SCORES and actual_evals > 0:
+                _dump_scores(k + 1, rank, local_cands_buf[:actual_evals], local_scores_buf[:actual_evals])
 
             local_failures = failure_count_gpu[0].item() + failure_count_gpu[1].item()
             if actual_evals > 0:
