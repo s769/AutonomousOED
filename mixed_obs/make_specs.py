@@ -17,6 +17,11 @@ Group B_<base>: forced = velocity at every base sensor; branches choose the pres
 same way (gP_<obj>, first, geo, rand<k>).
 Group B_full600: velocity at all 600 eliminated exactly (velocity_cond.py), pressure subset of the
 600 (budget 300).  Group A_full600 (optional, --with-a600): forced pressure at all 600, then velocity.
+
+--fp64-manifest M (round 2): for every manifest entry with "differs" true whose stored design is one of the
+greedy bases of this spec (O/designs/<obj>_<tag>[_VP].txt, obj in --base-objs), the groups A_<name> and B_<name>
+(name = the entry's "name", f64_<stored name>) with the base read from the entry's "file" and the branch set of
+the stored counterpart; --fp64-only keeps only these groups.  Without --fp64-manifest the output is unchanged.
 """
 import argparse
 import json
@@ -73,8 +78,53 @@ def base_groups(bname, base, objs=("doptimal", "aqoi"), n_random=3, budget=None)
     return out
 
 
+def load_manifest(path):
+    """The fp64 re-selection manifest: a json list of entries with keys name, stored, file, setup, objective,
+    velocity, alpha, differs, first_diff_k, k_storage, route, machine (frontier/tools/fp64_round2.py)."""
+    with open(path) as fh:
+        man = json.load(fh)
+    if not isinstance(man, list):
+        raise ValueError(f"{path}: expected a json list of design entries")
+    return man
+
+
+def stored_name(entry):
+    """Stored design name of a manifest entry ("stored" is a design file path or a bare name)."""
+    st = str(entry["stored"])
+    return os.path.basename(st)[:-4] if st.endswith(".txt") else st
+
+
+def fp64_bases(manifest, base_names, designs=None):
+    """[(fp64 name, stored base name, design file)] of the manifest entries that differ from a round-1 base in base_names.
+    A stored path must be the base file O/designs/<base>.txt itself (e.g. the alpha = 0.0154 _VP re-selections
+    in alpha0154/designs are not bases of this study); a bare stored name of a velocity design must have alpha 1
+    or none."""
+    designs = designs or O + "/designs"
+    last = {e["name"]: i for i, e in enumerate(manifest)}  # a later entry of the same name supersedes an earlier one
+    out = []
+    for e in (e for i, e in enumerate(manifest) if last[e["name"]] == i):
+        if not e.get("differs"):
+            continue
+        sn = stored_name(e)
+        if sn not in base_names:
+            continue
+        st = str(e["stored"])
+        if st.endswith(".txt"):
+            if os.path.realpath(st) != os.path.realpath(f"{designs}/{sn}.txt"):
+                continue
+        elif e.get("velocity", "none") != "none" and e.get("alpha") not in (None, 1, 1.0):
+            continue
+        name = str(e["name"])
+        if not name.replace("_", "").replace(".", "").isalnum() or name in base_names or "__" in name:
+            raise ValueError(f"manifest name {name!r} cannot be used as a base name")
+        out.append((name, sn, str(e["file"])))
+    if len({n for n, _, _ in out}) != len(out):
+        raise ValueError("duplicate manifest names")
+    return out
+
+
 def specs(tag, with_a600=False, b600_budget=300, base_objs=("doptimal", "aqoi"), goal_d_all=False, n_random_600=1,
-          suffix_600=""):
+          suffix_600="", fp64_manifest=None, fp64_only=False):
     """Defaults reproduce the original study.  Extensions (frontier/README.md, study 3): more design bases
     (base_objs, e.g. + qoi, aoptimal), the goal-D rule for every base (goal_d_all), the full-600 branches to
     b600_budget channels with n_random_600 random orders; suffix_600 is appended to the full-600 branch names
@@ -84,9 +134,23 @@ def specs(tag, with_a600=False, b600_budget=300, base_objs=("doptimal", "aqoi"),
     for o in base_objs:
         bases.append((f"{o}_{tag}", order(f"{o}_{tag}")))
         bases.append((f"{o}_{tag}_VP", order(f"{o}_{tag}_VP")))
+    def objs_of(bname):
+        return ("doptimal", "aqoi", "qoi") if (bname == "adhoc175" or goal_d_all) else ("doptimal", "aqoi")
+
     for bname, base in bases:
-        objs = ("doptimal", "aqoi", "qoi") if (bname == "adhoc175" or goal_d_all) else ("doptimal", "aqoi")
-        groups += base_groups(bname, base, objs=objs)
+        groups += base_groups(bname, base, objs=objs_of(bname))
+    fp64_groups = []
+    if fp64_manifest is not None:  # round 2: the fp64 re-selection of a stored base, same branch set
+        names = [b for b, _ in bases if b != "adhoc175"]
+        for fname, sname, path in fp64_bases(fp64_manifest, names):
+            base = [int(x) for x in np.loadtxt(path, ndmin=2)[:, 0]]
+            if len(base) != len(dict(bases)[sname]) or len(set(base)) != len(base) or not set(base) <= set(range(N)):
+                raise ValueError(f"{path}: not a {len(dict(bases)[sname])}-sensor design")
+            gs = base_groups(fname, base, objs=objs_of(sname))
+            for g in gs:  # informational keys (run_study.py reads name, base, columns, forced, prefixes, branches)
+                g["counterpart"] = sname
+                g["precision"] = "fp64"
+            fp64_groups += gs
     full = list(range(N))
     pre600 = sorted(set(PREFIXES + [300, b600_budget]))
     x = suffix_600
@@ -107,7 +171,9 @@ def specs(tag, with_a600=False, b600_budget=300, base_objs=("doptimal", "aqoi"),
                                      "budget": b600_budget} for o in ("doptimal", "aqoi") + (("qoi",) if goal_d_all else ())]
                        + [{"name": f"geo{x}", "forced": [N + j for j in geo[:b600_budget]]}]
                        + [{"name": b["name"], "forced": [N + j for j in b["forced"]]} for b in rands]})
-    return {"setup": tag, "groups": groups}
+    if fp64_only:
+        groups = []
+    return {"setup": tag, "groups": groups + fp64_groups}
 
 
 if __name__ == "__main__":
@@ -121,11 +187,20 @@ if __name__ == "__main__":
     ap.add_argument("--suffix-600", default="", help="appended to the full-600 branch names (e.g. _n600)")
     ap.add_argument("--base-objs", default="doptimal,aqoi", help="greedy designs used as bases (comma list)")
     ap.add_argument("--goal-d-all", action="store_true", help="goal-D (qoi) subset rule for every base")
+    ap.add_argument("--fp64-manifest", default=None,
+                    help="round 2: add the fp64 re-selections of the stored bases (json list, see the module doc)")
+    ap.add_argument("--fp64-only", action="store_true", help="with --fp64-manifest: only the fp64 base groups")
     a = ap.parse_args()
+    if a.fp64_only and not a.fp64_manifest:
+        ap.error("--fp64-only needs --fp64-manifest")
     sp = specs(a.tag, with_a600=a.with_a600, b600_budget=a.b600_budget, base_objs=tuple(a.base_objs.split(",")),
-               goal_d_all=a.goal_d_all, n_random_600=a.n_random_600, suffix_600=a.suffix_600)
+               goal_d_all=a.goal_d_all, n_random_600=a.n_random_600, suffix_600=a.suffix_600,
+               fp64_manifest=load_manifest(a.fp64_manifest) if a.fp64_manifest else None, fp64_only=a.fp64_only)
     if a.groups:
         keep = a.groups.split(",")
         sp["groups"] = [g for g in sp["groups"] if g["name"] in keep]
-    json.dump(sp, open(a.out, "w"))
+    tmp = f"{a.out}.tmp{os.getpid()}"
+    with open(tmp, "w") as fh:
+        json.dump(sp, fh)
+    os.replace(tmp, a.out)
     print(a.out, [g["name"] for g in sp["groups"]])

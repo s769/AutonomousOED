@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """Tables, design files and plot-ready JSON of the mixed-observation study.
 
-    python collect.py --runs RUNS_DIR --errors ERR.json [ERR2.json ...] --out OUT_DIR
+    python collect.py --runs RUNS_DIR [RUNS_DIR2 ...] --errors ERR.json [ERR2.json ...] --out OUT_DIR [--manifest M]
 
 RUNS_DIR/<setup>/<group>__<branch>.json(.npz) from run_study.py (and velocity_all600.py), param-error
 JSON files from param_error.py.  Writes
@@ -9,6 +9,12 @@ JSON files from param_error.py.  Writes
     OUT/curves_<setup>.json       per-step values of every branch (plot-ready)
     OUT/designs/<setup>__<group>__<branch>.txt   selection order: kind (p|v), candidate index (0..599),
                                                  step, cumulative D, qvar, realised QoI error (noisy)
+
+Several runs directories (round 2: the round-1 runs, read only, then the new ones) are read in the order given;
+a branch present in two of them is an error.  --manifest (the fp64 re-selection manifest, a json list with keys
+name, stored, k_storage, ...) adds the columns precision (fp64: base re-selected in fp64, i.e. a manifest name;
+fp32-selected: a stored greedy base; n/a: ad hoc 175, full 600, velocity only), k_storage (manifest) and
+counterpart (the other design of an fp64 / stored pair).  Without it the output is unchanged.
 """
 import argparse
 import csv
@@ -44,20 +50,40 @@ def describe(group, branch, tag):
     return base, rule, f"all {base}", rule
 
 
+def precision_of(base, group, manifest):
+    """(precision, k_storage, counterpart) of a base (collect.py --manifest)."""
+    by_name = {e["name"]: e for e in manifest}
+    if base in by_name or base.startswith("f64_"):
+        e = by_name.get(base, {})
+        st = str(e.get("stored", ""))
+        return "fp64", e.get("k_storage", ""), (os.path.basename(st)[:-4] if st.endswith(".txt") else st)
+    if group == "B0" or base in ("adhoc175", "full600"):
+        return "n/a", "", ""
+    return "fp32-selected", "", ""  # counterpart: the fp64 bases present in the table (main)
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--runs", required=True)
+    ap.add_argument("--runs", required=True, nargs="+", help="runs directories (read in this order)")
     ap.add_argument("--errors", nargs="*", default=[])
     ap.add_argument("--out", required=True)
+    ap.add_argument("--manifest", default=None, help="fp64 re-selection manifest: precision columns")
     a = ap.parse_args()
+    manifest = json.load(open(a.manifest)) if a.manifest else None
     errs = {}
     for f in a.errors:
         errs.update(json.load(open(f))["errors"])
     os.makedirs(a.out + "/designs", exist_ok=True)
     rows, curves = [], {}
-    for setup_dir in sorted(glob.glob(a.runs + "/*/")):
+    seen = {}
+    setup_dirs = [d for r in a.runs for d in sorted(glob.glob(r + "/*/"))]
+    for setup_dir in setup_dirs:
         setup = os.path.basename(setup_dir.rstrip("/"))
         for jf in sorted(glob.glob(setup_dir + "*.json")):
+            key_b = (setup, os.path.basename(jf))
+            if key_b in seen:
+                raise SystemExit(f"{jf}: also in {seen[key_b]}")
+            seen[key_b] = jf
             js = json.load(open(jf))
             group, br = js["group"], js["branch"]
             tag = setup
@@ -100,12 +126,24 @@ def main():
                              "qoi_rel_err_clean": r.get("qerr_clean"),
                              "m_int_rel_err_noisy": e.get("m_int_rel_err_noisy"), "m_int_rel_err_clean": e.get("m_int_rel_err_clean"),
                              "m_rel_err_noisy": e.get("m_rel_err_noisy"), "m_rel_err_clean": e.get("m_rel_err_clean")})
+                if manifest is not None:
+                    rows[-1].update(zip(("precision", "k_storage", "counterpart"), precision_of(base, group, manifest)))
+    if manifest is not None:
+        pairs = {}
+        for r in rows:
+            if r["precision"] == "fp64":
+                pairs.setdefault(r["counterpart"], set()).add(r["base"])
+        for r in rows:
+            if r["precision"] == "fp32-selected":
+                r["counterpart"] = ",".join(sorted(pairs.get(r["base"], ())))
     with open(a.out + "/mixed_obs_results.csv", "w", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
         w.writeheader()
         w.writerows(rows)
     for setup, cv in curves.items():
-        json.dump(cv, open(f"{a.out}/curves_{setup}.json", "w"))
+        with open(f"{a.out}/curves_{setup}.json.tmp", "w") as fh:
+            json.dump(cv, fh)
+        os.replace(f"{a.out}/curves_{setup}.json.tmp", f"{a.out}/curves_{setup}.json")
     print(f"{len(rows)} rows, {sum(len(v) for v in curves.values())} branches")
 
 
