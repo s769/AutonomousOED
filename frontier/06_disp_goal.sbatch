@@ -47,9 +47,12 @@ lane() { for job in "$@"; do sel $job 2; done; }
 export SLURM_EXACT=1
 lane "ahist lag_nt420 none 1" "ahist eul_nt420 paired 1" "ahist lag_nt420 paired 1" "ahist eul_nt256 paired 0.0154" \
      "ahist lag_nt256 paired 0.0154" "adisp eul_nt420 paired 1" "adisp eul_nt256 paired 1" &
+p1=$!
 lane "ahist eul_nt420 paired 0.0154" "ahist lag_nt420 paired 0.0154" "ahist eul_nt256 paired 1" \
      "ahist lag_nt256 paired 1" "adisp lag_nt420 paired 1" "adisp lag_nt256 paired 1" &
-wait
+p2=$!
+# wait for the two lanes only: a bare `wait` also waits for the tee of the exec redirection above and never returns
+wait $p1 $p2
 n=$(for f in "$R"/designs/*.txt; do [ "$(grep -vc '^#' "$f")" -ge 175 ] && echo x; done | wc -l)
 aoed_log "$n / 13 designs complete"
 [ "$n" -ge 13 ] && aoed_done disp_goal
