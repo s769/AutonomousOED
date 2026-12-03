@@ -58,6 +58,9 @@ export AOED_MAX_GAP=${AOED_MAX_GAP:-16}            # sensors closer than this sh
 # GEMM operand layout rocBLAS runs fast in fp64 (MI210, ahist nt=420, k = 100: score 0.41 -> 0.26 s per candidate;
 # same products, only the fp64 summation order changes; the stored factor is unchanged)
 export AOED_SV_COL_PANELS=${AOED_SV_COL_PANELS:-1}
+# AOED_SV_E0_F64=1 (not set here; cross_eval_gpu --e0-double does the same for one run): goal-objective solve
+# E0 = Lt^-1 (s Bt) in fp64 arithmetic on the fp32 storage.  The fp32 solve is the less accurate part of goal D in
+# the pressure-only setups (frontier/11_goalD_recheck.sbatch); off by default so that selections are unchanged.
 # The default Orion layout keeps the first 128 GiB of a large file on ONE disk OST (8 beyond): 64 ranks reading
 # the flat K operators saturate it.  work_striped/ holds 64-stripe copies (frontier/tools/make_striped_copies.sh, compared
 # byte for byte with the inputs; VERIFIED is written only then).  The inputs themselves are never modified.

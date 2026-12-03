@@ -315,6 +315,11 @@ def set_lower_(L, r0, blk):
 # column-panel form) or contract a 2048 x n row panel over n (~11 TF/s at n = 40000).  Same products,
 # summed in another order (fp64 round-off); default off, so other sites keep the original order.
 _COL_PANELS = os.environ.get("AOED_SV_COL_PANELS", "0") == "1"
+# AOED_SV_E0_F64=1 (or GreedyState(e0_double=True), cross_eval_gpu --e0-double): with fp32 storage, the per-step
+# solve E0 = Lt^-1 (s Bt) of the goal objectives runs in fp64 arithmetic on the stored fp32 factor and Bt
+# (exact products, fp64 sums); Gq_post / tr(E0^T E0) are taken from the fp64 E0, which is then stored in fp32.
+# Default off: the fp32 solve (ROCm: rocm_compat's blocked trsm) is kept, and selections are unchanged.
+_E0_F64 = os.environ.get("AOED_SV_E0_F64", "0") == "1"
 
 
 def _diag_solve_(L, B, j0, j1, upper, cache):
@@ -717,7 +722,7 @@ class GreedyState:
     """
 
     def __init__(self, prob, objective, velocity="paired", dtype=torch.float32, capacity=None,
-                 stda_arith="double", kt_host=False, param_steps=None):
+                 stda_arith="double", kt_host=False, param_steps=None, e0_double=None):
         if objective not in OBJECTIVES:
             raise ValueError(f"objective must be one of {OBJECTIVES}")
         if velocity not in ("none", "paired"):
@@ -749,6 +754,8 @@ class GreedyState:
         # ("double" = fp64 accumulation of the fp32-stored operands; "mixed" = fp64 solves, fp32 Mt X)
         self.solve64 = stda_arith in ("double", "mixed") or dtype == torch.float64
         self.mx64 = stda_arith == "double" or dtype == torch.float64
+        # goal objectives: E0 solve in fp64 arithmetic with fp32 storage (see _E0_F64)
+        self.e0_64 = (_E0_F64 if e0_double is None else bool(e0_double)) and dtype != torch.float64
         self._value = self._base = None
         # want_grad: score() also leaves the relaxation gradient d f / d w_c in last_grad (certificates.py)
         self.want_grad, self.last_grad = False, float("nan")
@@ -801,9 +808,11 @@ class GreedyState:
             if done is not None:  # every row panel was read once: the queued downdates are applied
                 done()
         if self.goal:
-            self.E0 = solve_lower_(self.P.lower(n), self.Bt * s, cache=self._tri, cols=False)  # kept: original order
+            rhs = self.Bt.to(sd).mul_(s) if self.e0_64 else self.Bt * s
+            E0 = solve_lower_(self.P.lower(n), rhs, cache=self._tri, cols=False)  # kept: original order
+            del rhs
             if self.obj == "qoi":
-                G0 = _gram64(self.E0)
+                G0 = _gram64(E0)
                 self.e0sq = float(G0.diagonal().sum())
                 Gp = G0.mul_(-1.0 / s).add_(self.Gt)  # Gq_post(S) = Gt - E0^T E0 / s
                 Gp = 0.5 * (Gp + Gp.T)
@@ -817,8 +826,10 @@ class GreedyState:
                     self.logdet_gp = float(lad) if float(sign) > 0 else float("nan")
                 del G0, Gp
             else:
-                self.e0sq = float(sum(float((self.E0[r : r + 8192].to(sd) ** 2).sum())
-                                      for r in range(0, self.E0.shape[0], 8192)))
+                self.e0sq = float(sum(float((E0[r : r + 8192].to(sd) ** 2).sum())
+                                      for r in range(0, E0.shape[0], 8192)))
+            self.E0 = E0 if E0.dtype == self.dt else E0.to(self.dt)  # score() uses E0 in the storage dtype
+            del E0
         if self.paired:
             gS = s * p.gamma[self.S_t]  # (k, n)
             self.lam_all = torch.linalg.solve_triangular(self.Lam, gS, upper=False) if k else gS

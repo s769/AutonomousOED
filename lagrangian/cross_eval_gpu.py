@@ -52,6 +52,12 @@ ap.add_argument("--vel-noise-ratio", type=float, default=1.0,
                 help="velocity / pressure noise variance ratio alpha for the _VP setups (default 1)")
 ap.add_argument("--design", action="append", default=[], metavar="NAME=PATH",
                 help="extra design file (first column = sensor ids, in selection order)")
+ap.add_argument("--e0-double", action="store_true",
+                help="goal objectives: solve E0 = Lt^-1 (s Bt) in fp64 arithmetic on the fp32-stored factor (the "
+                     "default fp32 solve is less accurate for goal D in the pressure-only setups on ROCm); "
+                     "select_velocity AOED_SV_E0_F64")
+ap.add_argument("--precision", choices=("single", "double"), default="single",
+                help="storage of the retained factor and of Bt (double: twice the GPU memory)")
 args = ap.parse_args()
 rank = int(os.environ.get("SLURM_PROCID", 0))
 ntasks = int(os.environ.get("SLURM_NTASKS", 1))
@@ -180,7 +186,8 @@ for ci, (tag, obj) in enumerate(combos):
     kf, bf, mf, lag, paired = files(tag)
     goal, stda = obj in ("qoi", "aqoi"), obj in sv.STDA_WEIGHT
     mf = mf.get(obj)
-    dtype = torch.float32  # fp32 storage; select_velocity does the sensitive arithmetic in fp64
+    # fp32 storage by default; select_velocity does the sensitive arithmetic in fp64
+    dtype = torch.float64 if args.precision == "double" else torch.float32
     vel = None
     if paired:
         vel = dict(a=sv._load_npz(FILES + "/a_tensor_600_sensors.npz", "a_tensor"),
@@ -218,7 +225,8 @@ for ci, (tag, obj) in enumerate(combos):
             # exact capacity (growth by doubling would overshoot to 256 sensors); paired standard A keeps
             # Kt in host memory, as the selection does
             state = sv.GreedyState(prob, obj, "paired" if paired else "none", dtype, capacity=max(todo),
-                                   kt_host=stda and paired, param_steps=NT_PARAM)
+                                   kt_host=stda and paired, param_steps=NT_PARAM,
+                                   e0_double=True if args.e0_double else None)
             pos = 0
             for k in todo:
                 for c in S[pos:k]:

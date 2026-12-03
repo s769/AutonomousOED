@@ -418,6 +418,27 @@ def test_standard_a_single_precision_storage(synth, velocity, arith):
     assert rel(st.value, vals_ref[-1]) < 2e-4  # tr(K^-1 M) recomputed from the packed state
 
 
+@pytest.mark.parametrize("velocity", VELOCITY)
+@pytest.mark.parametrize("objective", ("qoi", "aqoi"))
+def test_e0_double_with_single_storage(synth, velocity, objective):
+    """e0_double (AOED_SV_E0_F64): fp64 E0 solve on fp32 storage.  Same picks, the refreshed value is at least as
+    close to brute force as the fp32 solve, E0 stays in the storage dtype; no effect with fp64 storage."""
+    sy = synth["lag_trunc"]
+    S_ref, vals_ref = sy.brute_greedy(objective, velocity, 4)
+    errs = {}
+    for e0d in (False, True):
+        st = sv.GreedyState(sy.problem(np.float32), objective, velocity, torch.float32, e0_double=e0d)
+        assert st.e0_64 == e0d
+        S, vals = sv.greedy(st, 4)
+        assert S == S_ref and max(rel(v, r) for v, r in zip(vals, vals_ref)) < 2e-4
+        assert st.E0.dtype == torch.float32
+        errs[e0d] = rel(st.value, vals_ref[-1])
+    assert errs[True] < 2e-4 and errs[True] <= errs[False] * 1.5 + 1e-12
+    a = sv.greedy(sv.GreedyState(sy.problem(), objective, velocity, torch.float64), 4)
+    st64 = sv.GreedyState(sy.problem(), objective, velocity, torch.float64, e0_double=True)
+    assert not st64.e0_64 and sv.greedy(st64, 4) == a  # fp64 storage: bit for bit unchanged
+
+
 @pytest.mark.parametrize("objective", OBJECTIVES)
 def test_kt_in_host_memory(synth, objective):
     """Paired velocity with Kt streamed from host memory: same greedy, also after a rebuild and with growth."""
