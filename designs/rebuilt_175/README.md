@@ -19,6 +19,9 @@ Sensor lists, cross-evaluations, and comparison plots for the corrected
 
 Format for selection files: `sensor_id  cumulative_objective` (one sensor per line, selection order).
 
+`*_fp64.txt` (sensor ids only, selection order) are the double-precision greedy re-selections of the same objectives; they are the canonical designs.
+The earlier `regular_dopt_175.txt`, `qoi_dopt_175.txt` and `qoi_aopt_175.txt` (single-precision selection) are kept unchanged.
+
 Cross-eval format: `# Index Reg_Obj Goal_Obj` then one row per selected sensor in the same order as the matching design file.
 
 Copies of the D-vs-A plots also land in `figures/local/`.
