@@ -623,7 +623,7 @@ def spec_names(D):
     for p in glob.glob(f"{D}/specs/*.json"):
         js = json.load(open(p))
         if isinstance(js, dict) and "designs" in js:
-            names.update(d["name"] for d in js["designs"])
+            names.update(d["name"] for d in js["designs"] if "seq" in d)  # spec files only, not the design book
     p = f"{D}/specs/seeded_names.txt"
     if os.path.exists(p):
         names.update(x.strip() for x in open(p) if x.strip())
