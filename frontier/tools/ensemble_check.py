@@ -11,6 +11,12 @@
         draw I (make_noise_draws.py --export I; eval_sets --p-noisy / --v-noisy): QoI errors of every record,
         the y solutions and (if both have them) the parameter errors
 
+    python frontier/tools/ensemble_check.py velonly --ens DIR --vel-only RESULTS/vel_only_a<alpha> [--tol 1e-8]
+        the velocity-only designs of DIR (noise_ensemble_a<alpha>/velonly, ensemble_specs.py) against the runs
+        that selected them (vel_only_results.csv of the same alpha, full precision): 'orig' against the noisy and
+        'clean' against the clean QoI error at every recorded k, the expected values (D, goal A, qvar, goal D)
+        likewise, and m_int / m_rel at the k the csv has a parameter error for (k = 175)
+
 Prints one line per compared value class with the largest relative difference; exits 1 if one exceeds --tol.
 """
 import argparse
@@ -145,19 +151,60 @@ def check_draw(a):
     return worst, n
 
 
+def check_velonly(a):
+    ens, per = rows(a.ens), perr(a.ens)
+    ref = {}
+    for r in csv.DictReader(open(f"{a.vel_only}/vel_only_results.csv")):
+        ref[(r["setup"], r["branch"], int(r["k"]))] = r
+    pairs = [("qerr_orig", "qoi_rel_err_noisy"), ("qerr_clean", "qoi_rel_err_clean"), ("doptimal", "D_logdetK"),
+             ("aqoi", "f_aqoi"), ("qvar", "qvar"), ("qoi", "goalD")]
+    worst, n = {}, 0
+    for name, r in sorted(ens.items()):
+        m = r["meta"]
+        if not m.get("velocity_only"):
+            continue
+        br = m["design"].rsplit("_nt", 1)[0]
+        if a.designs and m["design"] not in a.designs.split(","):
+            continue
+        for rec in r["records"]:
+            k = int(rec["k_channels"])
+            rr = ref.get((r["setup"], br, k))
+            if rr is None:
+                continue
+            for c0, c1 in pairs:
+                if c0 in rec and rr.get(c1) not in (None, ""):
+                    w = f"{c0} vs {c1} (k = all recorded)"
+                    worst[w] = max(worst.get(w, 0), rel(rec[c0], float(rr[c1])))
+                    n += 1
+            pe = per.get(f"{r['setup']}/ens/{name}/{k}")
+            if pe:
+                for mm in ("m_int_rel_err", "m_rel_err"):
+                    for col, rc in (("orig", "noisy"), ("clean", "clean")):
+                        if rr.get(f"{mm}_{rc}") not in (None, ""):
+                            w = f"{mm}_{col} vs {mm}_{rc} (k = {k})"
+                            worst[w] = max(worst.get(w, 0), rel(pe[f"{mm}_{col}"], float(rr[f"{mm}_{rc}"])))
+                            n += 1
+            if a.verbose:
+                print(f"  {name} k={k}: qerr orig {rec['qerr_orig']:.15g} csv {float(rr['qoi_rel_err_noisy']):.15g}"
+                      + (f"; m_int orig {pe['m_int_rel_err_orig']:.15g} csv {rr['m_int_rel_err_noisy']}"
+                         if pe and rr.get("m_int_rel_err_noisy") else ""))
+    return worst, n
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=("orig", "draw"))
+    ap.add_argument("mode", choices=("orig", "draw", "velonly"))
     ap.add_argument("--ens", required=True)
     ap.add_argument("--sweeps")
     ap.add_argument("--old")
     ap.add_argument("--draw", type=int)
+    ap.add_argument("--vel-only", help="velonly: results/vel_only_a<alpha> (vel_only_results.csv)")
     ap.add_argument("--designs", default=None)
     ap.add_argument("--tol", type=float, default=None)
     ap.add_argument("--verbose", action="store_true")
     a = ap.parse_args()
-    worst, n = check_orig(a) if a.mode == "orig" else check_draw(a)
-    tol = a.tol if a.tol is not None else (1e-8 if a.mode == "orig" else 1e-10)
+    worst, n = {"orig": check_orig, "draw": check_draw, "velonly": check_velonly}[a.mode](a)
+    tol = a.tol if a.tol is not None else (1e-10 if a.mode == "draw" else 1e-8)
     print(f"{a.mode}: {n} values compared")
     bad = False
     for k, v in sorted(worst.items()):

@@ -16,7 +16,10 @@
 #                                                          spread over the job's nodes; or CASES="name ..."
 #   bash   frontier/10_calibration_vp.sbatch readme        (login node): $OUT/README.md from out/*.json
 # Groups: repro = ad hoc 175 (reproduces the Perlmutter vp_draws_uniform175_*), main = aqoi, qoi (designs/ and
-# alpha0154/designs/), extra = doptimal, aoptimal.
+# alpha0154/designs/), extra = doptimal, aoptimal, velonly = the greedy velocity-only designs (vel_only_a<alpha>/designs,
+# gV_aqoi, gV_qoi, gV_doptimal, both windows, selected at alpha 1 and 0.0154): velocity at the design sensors and no
+# pressure channel (row / column selection of the p+v matrices; out/vp_draws_velonly_*.json), e.g.
+#   sbatch -N 4 -t 01:00:00 --export=ALL,CGROUPS=velonly frontier/10_calibration_vp.sbatch
 # Restartable: a case writes work/<case>/draws.npz and work/<case>/alpha_<a>.json as it goes (stage = one dense
 # fp64 factorisation plus solves) and out/vp_draws_<case>.json at the end; finished stages/cases are skipped, an
 # interrupted stage is redone.  Resubmit until the log says "complete".

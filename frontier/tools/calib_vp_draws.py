@@ -27,6 +27,16 @@ LAPACK through ``lapack64.py`` (numpy's OpenBLAS; no scipy on Frontier); the thr
 alpha are solved in one call; the work is split into restartable stages (draws, one per alpha) under
 ``<out>/work/<case>/``; per-draw coverage / relative error are stored as well.
 
+Velocity-only cases (group velonly; the greedy velocity-only designs of results/vel_only_a<alpha>/designs,
+frontier/19_vel_only.sbatch): velocity at the design's sensors and no pressure channel.  The data are the velocity
+rows of d, so every matrix is the row / column selection of the p+v quantities above with the pressure rows
+removed: C = the velocity-velocity block Gamma_red[S, S] (x) I_nt of C_aug (fill_cvv), B = the velocity rows of
+B_aug (build_bv), noise ratio I, K(alpha) = alpha I + s C; the two stages are the same code with Np = 0 pressure
+rows.  Eulerian units (gamma^2 = the Eulerian pressure noise variance, so the velocity noise variance of the draws
+is exactly that of the velocity data file); real data = the velocity rows of the noisy velocity file.  The draws
+are a realisation of the velocity-only marginal law (their factor is that of the selected block), not the velocity
+rows of a p+v case's draws.  Case names velonly_gV_<obj>_nt<T>_a<alpha>, outputs out/vp_draws_<case>.json.
+
 Usage (one case; the batch script frontier/10_calibration_vp.sbatch loops over the case table):
   python frontier/tools/calib_vp_draws.py run --case aqoi_eul_nt256_VP --out $AOED_RESULTS/calibration_vp
   python frontier/tools/calib_vp_draws.py list [--group main]     # case table
@@ -58,6 +68,12 @@ PERLMUTTER_RATIO = 1.1918558437255233e-13 / 7.738665858571982e-12   # hard-coded
 
 OBJS_MAIN = ("aqoi", "qoi")
 OBJS_EXTRA = ("doptimal", "aoptimal")
+OBJS_VELONLY = ("aqoi", "qoi", "doptimal")
+VELONLY_ALPHAS = ("1", "0.0154")
+
+
+def results_dir():
+    return os.environ.get("AOED_RESULTS") or os.path.join(os.path.dirname(os.path.dirname(lc.OUT.rstrip("/"))), "results")
 SETUPS = [(p, t) for t in (256, 420) for p in ("eul", "lag")]
 
 
@@ -79,6 +95,15 @@ def case_table():
                 cases[f"a0154_{obj}_{tag}"] = dict(group=grp, design=f"{O}/alpha0154/designs/{obj}_{tag}.txt",
                                                    pressure=p, nt=t, selection="greedy, alpha = 0.0154",
                                                    xeval_key=f"a0154_{obj}_{tag}")
+    R = results_dir()
+    for al in VELONLY_ALPHAS:
+        for obj in OBJS_VELONLY:
+            for t in (256, 420):
+                cases[f"velonly_gV_{obj}_nt{t}_a{al}"] = dict(
+                    group="velonly", design=f"{R}/vel_only_a{al}/designs/gV_{obj}_eul_nt{t}.txt", pressure="eul",
+                    nt=t, selection=f"greedy velocity-only ({obj}), alpha = {al}", xeval_key=None, velocity_only=True,
+                    vel_only_ref=dict(csv=f"{R}/vel_only_a{al}/vel_only_results.csv", setup=f"eul_nt{t}",
+                                      branch=f"gV_{obj}", alpha=al))
     return cases
 
 
@@ -128,6 +153,22 @@ def fill_caug(A, Cp, a_pv, g_vv, nt):
     eye = np.eye(nt)
     for c in range(k):   # velocity-velocity: Gamma_red[S_c, S_j] delta_{t t'}
         A[Np + c * nt:Np + (c + 1) * nt, Np:] = (g_vv[c][None, :, None] * eye[:, None, :]).reshape(nt, Np)
+
+
+def fill_cvv(A, g_vv, nt):
+    """Velocity-only C (prior scale 1) into the C-ordered (k nt)^2 buffer A: Gamma_red[S_c, S_j] delta_{t t'}, i.e.
+    the velocity-velocity block C_aug[Np:, Np:] that fill_caug writes (the same expression, without the offset)."""
+    k = g_vv.shape[0]
+    Nv = k * nt
+    assert A.shape == (Nv, Nv)
+    eye = np.eye(nt)
+    for c in range(k):
+        A[c * nt:(c + 1) * nt, :] = (g_vv[c][None, :, None] * eye[:, None, :]).reshape(nt, Nv)
+
+
+def build_bv(aq_S, nt):
+    """Velocity rows of B_aug (build_b without the pressure rows): aq[q, j, t'' - t]."""
+    return lc.qv_block_matrix(aq_S, np.arange(aq_S.shape[1]), nt_obs=nt)
 
 
 def build_b(Bp, aq_S, nt):
@@ -279,6 +320,22 @@ def xeval_qvar(key, alpha, tag):
     return None if v is None else dict(qvar=float(v), file=f, vel_noise_ratio=x.get("vel_noise_ratio"))
 
 
+def vel_only_qvar(ref, alpha, ratio):
+    """qvar at 175 velocity channels from vel_only_results.csv (the run that selected the design), for the inversion
+    weight that run used (alpha 1, or 0.0154 for the data-consistent weight; this driver uses ratio = 0.015401)."""
+    import csv
+    if not ref or not os.path.exists(ref["csv"]):
+        return None
+    a_run = 1.0 if ref["alpha"] == "1" else float(ref["alpha"])
+    if not (alpha == 1.0 and a_run == 1.0) and not (alpha != 1.0 and a_run != 1.0):
+        return None
+    for r in csv.DictReader(open(ref["csv"])):
+        if r["setup"] == ref["setup"] and r["branch"] == ref["branch"] and int(r["k"]) == 175:
+            return dict(qvar=float(r["qvar"]), file=ref["csv"], vel_noise_ratio=a_run,
+                        note="block greedy fp64 GPU run; alpha of that run in vel_noise_ratio")
+    return None
+
+
 def run_case(args):
     import h5py
     t0 = time.time()
@@ -320,15 +377,19 @@ def run_case(args):
     if args.k_first:
         assert args.case not in table, "--k-first needs a custom case name (smoke tests)"
         S = S[:args.k_first]
+    vonly = bool(spec.get("velocity_only")) or args.velocity_only
+    if vonly:
+        assert pressure == "eul", "velocity-only cases use Eulerian units (pressure type irrelevant)"
     k = S.size
-    Np = k * nt
-    N = 2 * Np
+    Np = 0 if vonly else k * nt      # pressure rows
+    N = Np + k * nt
     nd, seed = args.n_draws, args.seed
     draws_f = os.path.join(work, "draws.npz")
     alpha_f = {a: os.path.join(work, f"{alpha_key(a)}.json") for a in alphas}
     todo_draws = not os.path.exists(draws_f)
     todo_alpha = [a for a in alphas if not os.path.exists(alpha_f[a])]
-    meta = dict(case=args.case, N=N, gamma2=g2, velocity_noise_ratio_in_data=ratio,
+    meta = dict(case=args.case, N=N, velocity_only=vonly, channels=("velocity at the design sensors, no pressure"
+                if vonly else "pressure and velocity at the design sensors"), gamma2=g2, velocity_noise_ratio_in_data=ratio,
                 design_file=spec["design"], design_selection=spec["selection"], k=int(k), pressure=pressure,
                 nt_obs=nt, prior_scale=S_PRIOR, seed=seed, rng="numpy.random.default_rng(seed).standard_normal, "
                 "order W1 (N x n), W2 (8820 x n), E (N x n), generated on the CPU",
@@ -342,6 +403,8 @@ def run_case(args):
                             "data-consistent"),
                 code="frontier/tools/calib_vp_draws.py (port of check1_calibration/scripts/calib_vp_draws.py)",
                 lapack=lp.library(), blas_numpy="numpy's OpenBLAS (GEMMs, eigh)")
+    if vonly:
+        meta.update(K_file=None, B_file="velocity rows only (aq_tensor_600_sensors.npz)", real_data=dict(velocity=P["v_noisy"]))
     log(f"case {args.case}: k={k} nt={nt} N={N} design={spec['design']} stages: draws={todo_draws} "
         f"alphas={todo_alpha} BLAS threads={lp.get_threads()} lib={lp.library()}")
     timing = {}
@@ -352,29 +415,35 @@ def run_case(args):
         a_pv, g_vv = pv_tensors(a_full, gamma, S, pressure)
         del a_full
         aq = np.load(P["aq"])["aq_tensor"]
-        with h5py.File(P["B"]) as h:
-            nb = int(h["B"].attrs.get("obs_steps", NT_FILE))
-            Bp = np.empty((Np, NQ * NTQ))
-            for j, i in enumerate(S):
-                Bp[j * nt:(j + 1) * nt] = h["B"][i * nb:i * nb + nt]
-        B = build_b(Bp, aq[:, S, :], nt)
+        Bp = None
+        if not vonly:
+            with h5py.File(P["B"]) as h:
+                nb = int(h["B"].attrs.get("obs_steps", NT_FILE))
+                Bp = np.empty((Np, NQ * NTQ))
+                for j, i in enumerate(S):
+                    Bp[j * nt:(j + 1) * nt] = h["B"][i * nb:i * nb + nt]
+        B = build_bv(aq[:, S, :], nt) if vonly else build_b(Bp, aq[:, S, :], nt)
         del Bp
         with h5py.File(P["Kq"]) as h:
             Kq = h["mat"][:].reshape(NQ * NTQ, -1)
         Kq = 0.5 * (Kq + Kq.T)
         q_true = lc.read_vec(P["q_true"])
         rows = (S[:, None] * NT_FILE + np.arange(nt)[None, :]).reshape(-1)
-        d_obs = np.concatenate([lc.read_vec(P["p_noisy"])[rows], lc.read_vec(P["v_noisy"])[rows]])
-        with h5py.File(P["K"]) as h:
-            at = h["mat"].attrs
-            assert float(at["prior_scale"]) == 1.0 and int(at["noise_added"]) == 0
-        log(f"reading pressure C ({k} strips, {args.workers} workers) from {P['K']}")
-        Cp = np.empty((Np, Np))
-        reader = functools.partial(lc.read_k_strip, cols=S, nt=nt, path=P["K"], two_d=False)
-        lc.pool_k_rows(Cp, S, nt, args.workers, reader, log=lambda a: log(f"  C rows {a}/{k}"))
+        if vonly:
+            d_obs = lc.read_vec(P["v_noisy"])[rows]
+            fill = functools.partial(fill_cvv, g_vv=g_vv, nt=nt)
+        else:
+            d_obs = np.concatenate([lc.read_vec(P["p_noisy"])[rows], lc.read_vec(P["v_noisy"])[rows]])
+            with h5py.File(P["K"]) as h:
+                at = h["mat"].attrs
+                assert float(at["prior_scale"]) == 1.0 and int(at["noise_added"]) == 0
+            log(f"reading pressure C ({k} strips, {args.workers} workers) from {P['K']}")
+            Cp = np.empty((Np, Np))
+            reader = functools.partial(lc.read_k_strip, cols=S, nt=nt, path=P["K"], two_d=False)
+            lc.pool_k_rows(Cp, S, nt, args.workers, reader, log=lambda a: log(f"  C rows {a}/{k}"))
+            fill = functools.partial(fill_caug, Cp=Cp, a_pv=a_pv, g_vv=g_vv, nt=nt)
         timing["inputs_s"] = time.time() - tt
         log("inputs read")
-        fill = functools.partial(fill_caug, Cp=Cp, a_pv=a_pv, g_vv=g_vv, nt=nt)
         A = np.empty((N, N))
         if todo_draws:
             tt = time.time()
@@ -396,6 +465,8 @@ def run_case(args):
             e["seconds"] = time.time() - tt
             e["peak_rss_gb"] = _rss_gb()
             e["qvar_round1_xeval"] = xeval_qvar(spec.get("xeval_key"), a, f"{pressure}_nt{nt}_VP")
+            if vonly:
+                e["qvar_vel_only_run"] = vel_only_qvar(spec.get("vel_only_ref"), a, ratio)
             _dump(e, alpha_f[a])
             log(f"alpha {a:.4g}: {json.dumps({kk: v for kk, v in e.items() if kk != 'per_draw'})}")
         del A
@@ -423,23 +494,29 @@ def run_case(args):
 def write_readme(out):
     import glob
     table = case_table()
-    rows, done = [], set()
+    rows, vrows, done = [], [], set()
     for f in sorted(glob.glob(f"{out}/out/vp_draws_*.json")):
         r = json.load(open(f))
         done.add(r["case"])
+        vo = bool(r.get("velocity_only"))
         for key in sorted(k for k in r if k.startswith("alpha_")):
             e = r[key]
             d = e["draws"]
-            x = e.get("qvar_round1_xeval") or {}
-            rows.append(f"| {r['case']} | `{os.path.relpath(r['design_file'], lc.OUT)}` | {r['design_selection']} | "
+            x = (e.get("qvar_vel_only_run") if vo else e.get("qvar_round1_xeval")) or {}
+            (vrows if vo else rows).append(
+                        f"| {r['case']} | `{os.path.relpath(r['design_file'], results_dir() if vo else lc.OUT)}` | {r['design_selection']} | "
                         f"{e['alpha']:.6g} | {r['n_draws']} | {r['seed']} | {e['qvar']:.6g} | "
                         f"{x.get('qvar', float('nan')):.6g} | {d['cov95_mean']:.4f} "
                         f"({d['cov95_p05_p50_p95'][0]:.3f}-{d['cov95_p05_p50_p95'][2]:.3f}) | "
                         f"{d['resid_energy_over_trpost']:.3f} | {d['rms_rel_err']:.4f} vs {d['sqrt_qvar']:.4f} | "
                         f"{e['real_truth']['cov95']:.3f} / {e['real_truth']['rel_err']:.4f} / "
                         f"{e['real_truth']['resid_energy_over_trpost']:.3f} | {r.get('draw_jitter', 1e-8):g} | {e.get('seconds', 0):.0f} |")
-    missing = [c for c in table if c not in done]
-    txt = f"""# Prior-draw calibration of the pressure + velocity designs (Frontier, round 2)
+    missing = [c for c in table if c not in done and table[c]["group"] != "velonly"]
+    vmissing = [c for c in table if c not in done and table[c]["group"] == "velonly"]
+    hdr = ("| case | design file | selection | alpha | draws | seed | qvar | {ref} | draws cov95 mean (5-95 %) | "
+           "draws resid energy / tr post | draws rms rel err vs sqrt(qvar) | REAL truth cov95 / rel err / resid "
+           "energy / tr post | draw jitter | s |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n")
+    txt = f"""# Prior-draw calibration of the pressure + velocity and the velocity-only designs (Frontier, round 2)
 
 Written by `frontier/tools/calib_vp_draws.py readme` on {time.strftime('%Y-%m-%d %H:%M %Z')}.
 
@@ -472,14 +549,31 @@ alpha = 1 and alpha = sigma_v^2 / sigma_p^2 = 0.0154, the 95 % bands scored on e
 * Per case: `out/vp_draws_<case>.json` (Perlmutter format plus `alpha`, design file, seed, per-draw coverage and
   relative error, timings, peak memory); logs in `logs/`; restart files in `work/<case>/`.
 
-## Results ({len(done)} cases)
+## Results: pressure + velocity designs ({len(rows) // 2} cases, files `out/vp_draws_<case>.json`)
 
-| case | design file | selection | alpha | draws | seed | qvar | qvar round-1 xeval | draws cov95 mean (5-95 %) | draws resid energy / tr post | draws rms rel err vs sqrt(qvar) | REAL truth cov95 / rel err / resid energy / tr post | draw jitter | s |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-""" + "\n".join(rows) + f"""
+""" + hdr.format(ref="qvar round-1 xeval") + "\n".join(rows) + f"""
+
+## Velocity-only designs ({len(vrows) // 2} cases, files `out/vp_draws_velonly_*.json`)
+Group `velonly` of the case table: the greedy velocity-only designs (`gV_aqoi`, `gV_qoi`, `gV_doptimal`; greedy on
+the 600 velocity channels alone, fp64 block greedy, `results/vel_only_a<alpha>/designs/gV_<obj>_eul_nt<T>.txt`,
+frontier/19_vel_only.sbatch), windows 256 s and 420 s, selected at alpha = 1 and at alpha = 0.0154 (case suffix
+`_a<alpha>`).  Data = **velocity at the design's 175 sensors, no pressure channel**.  Same method and same
+settings (200 draws, seed 11, both inversion weights for every design, draws with velocity noise at 0.0154 gamma^2):
+every matrix is the row / column selection of the p+v case's matrices without the pressure rows (C = Gamma_red[S, S]
+(x) I_nt, the velocity-velocity block of C_aug; B = the velocity rows of B_aug), the draw and scoring code is the
+same with zero pressure rows.  Units: gamma^2 = the Eulerian pressure noise variance (the velocity noise variance of
+the draws is then exactly that of the velocity data file); real truth = the velocity rows of the noisy velocity file
+(`aug_obs_vec_noisy.h5`).  The draws are those of the velocity-only marginal law: they are not the velocity rows of
+the p+v cases' draws (the factor of the selected block differs), so p+v and velocity-only cases are compared by
+their statistics, not draw by draw.  Column "qvar velocity-only run": qvar at k = 175 of `vel_only_results.csv`
+(fp64 block greedy run that selected the design; given for the inversion weight of that run: alpha = 1 for `_a1`,
+alpha = 0.0154 (not 0.015401) for `_a0.0154`).
+
+""" + hdr.format(ref="qvar velocity-only run") + "\n".join(vrows) + f"""
 
 ## Not run
-{', '.join(missing) if missing else 'nothing: every case of the table was run.'}
+{', '.join(missing) if missing else 'nothing: every p+v case of the table was run.'}
+Velocity-only: {', '.join(vmissing) if vmissing else 'every case of the table was run.'}
 
 Not available on Orion, hence not repeated: the Perlmutter inversion-directory checks (stored `uq/QoI_UQ_1e4.h5`
 bracket, `compute_map_mp` q_map on the real data); replaced by the round-1 qvar column above.
@@ -488,7 +582,7 @@ bracket, `compute_map_mp` q_map on the real data); replaced by the round-1 qvar 
     with open(tmp, "w") as f:
         f.write(txt)
     os.replace(tmp, f"{out}/README.md")
-    print(f"wrote {out}/README.md ({len(done)} cases, {len(missing)} not run)")
+    print(f"wrote {out}/README.md ({len(done)} cases, {len(missing) + len(vmissing)} not run)")
 
 
 def main(argv=None):
@@ -508,6 +602,8 @@ def main(argv=None):
     r.add_argument("--jitters", default=None,
                    help="comma list of draw-factor jitters tried in order (default 1e-8,1e-6,1e-4; 1e-8 = Perlmutter)")
     r.add_argument("--k-first", type=int, default=None, help="smoke tests only: first k sensors of the design")
+    r.add_argument("--velocity-only", action="store_true",
+                   help="custom case: velocity at the design sensors only (the velonly cases set it themselves)")
     li = sub.add_parser("list")
     li.add_argument("--group", nargs="*", default=None)
     li.add_argument("--nt", type=int, default=None)

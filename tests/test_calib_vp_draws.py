@@ -179,7 +179,12 @@ def test_build_b_velocity_rows():
 
 def test_case_table():
     t = cv.case_table()
-    assert len(t) == 4 + 2 * 2 * 4 * 2
+    assert len([c for c in t.values() if c["group"] != "velonly"]) == 4 + 2 * 2 * 4 * 2
+    vo = {n: c for n, c in t.items() if c["group"] == "velonly"}
+    assert len(vo) == 3 * 2 * 2 and all(n.startswith("velonly_") and c["velocity_only"] for n, c in vo.items())
+    c = vo["velonly_gV_qoi_nt420_a0.0154"]
+    assert c["design"].endswith("/vel_only_a0.0154/designs/gV_qoi_eul_nt420.txt") and c["pressure"] == "eul"
+    assert c["nt"] == 420 and c["vel_only_ref"]["branch"] == "gV_qoi"
     assert t["aqoi_eul_nt256_VP"]["design"].endswith("designs/aqoi_eul_nt256_VP.txt")
     assert "/alpha0154/designs/qoi_lag_nt420_VP.txt" in t["a0154_qoi_lag_nt420_VP"]["design"]
     assert t["uniform175_lag_nt420_VP"]["nt"] == 420 and t["uniform175_lag_nt420_VP"]["group"] == "repro"
@@ -220,3 +225,72 @@ def test_trmm_numpy_fallback(lower, trans):
     x = np.asfortranarray(b)
     lp._trmm_numpy(u, x, lower, trans, 2.0, panel=5)
     np.testing.assert_allclose(x, 2.0 * ((T.T if trans else T) @ b), atol=1e-12)
+
+
+def test_velocity_only_is_a_selection():
+    """Velocity-only C and B are the velocity rows / columns of the p+v C_aug and B_aug."""
+    rng = np.random.default_rng(6)
+    ns, k, nt = 7, 4, 5
+    S, a_full, gamma, Np = synthetic(rng, ns, k, nt)
+    for pressure in ("eul", "lag"):
+        a_pv, g_vv = cv.pv_tensors(a_full, gamma, S, pressure)
+        A = np.full((2 * Np, 2 * Np), np.nan)
+        cv.fill_caug(A, spd(Np, rng), a_pv, g_vv, nt)
+        V = np.full((Np, Np), np.nan)
+        cv.fill_cvv(V, g_vv, nt)
+        np.testing.assert_array_equal(V, A[Np:, Np:])
+    aq = rng.standard_normal((2, ns, 9))
+    Bp = rng.standard_normal((Np, 2 * 9))
+    np.testing.assert_array_equal(cv.build_bv(aq[:, S, :], nt), cv.build_b(Bp, aq[:, S, :], nt)[Np:])
+
+
+def test_velocity_only_stages_brute_force():
+    """Stages with zero pressure rows on the velocity-only blocks against (i) the Perlmutter transcription with
+    Np = 0 and (ii) a direct dense posterior of the joint law of (velocity data, QoI) selected from the p+v law:
+    qvar, the conditional QoI covariance, the draw law (velocity noise at the ratio) and goal A."""
+    rng = np.random.default_rng(7)
+    ns, k, nt, nq = 8, 3, 6, 10
+    S, a_full, gamma, Np = synthetic(rng, ns, k, nt)
+    a_pv, g_vv = cv.pv_tensors(a_full * 0.1, gamma, S, "eul")
+    N = 2 * Np
+    C = np.empty((N, N))
+    cv.fill_caug(C, spd(Np, rng, 3.0), a_pv, g_vv, nt)
+    J = spd(N + nq, rng, 0.3)
+    J[Np:N, Np:N] = C[Np:, Np:] + 1.0 * np.eye(Np)   # velocity block of the joint law: (Gamma (x) I) + I
+    Cv, Bv, Kq = J[Np:N, Np:N].copy(), J[Np:N, N:].copy(), J[N:, N:].copy()   # selection: velocity rows only
+    s, g2, ratio, nd, seed = 3.0, 0.7, 0.0154, 11, 11
+    d_obs = rng.standard_normal(Np)
+    q_true = rng.standard_normal(nq)
+    Dn_r, Qt_r, ev_r, ref = perlmutter_reference(Cv, Bv, Kq, s, g2, ratio, 0, nd, seed, (1.0, ratio), d_obs, q_true)
+
+    def fill(A):
+        A[:] = Cv
+
+    A = np.empty((Np, Np))
+    dr = cv.draw_stage(A, fill, Bv, Kq, s, g2, ratio, 0, nd, seed, log=lambda *a: None)
+    np.testing.assert_allclose(dr["Dn"], Dn_r, rtol=1e-10, atol=1e-12)
+    np.testing.assert_allclose(dr["Qt"], Qt_r, rtol=1e-9, atol=1e-11)
+    # the draw noise is velocity noise at the ratio on every row: E = (Dn - gamma U^T W1) / gamma
+    r_ = np.random.default_rng(seed)
+    W1 = r_.standard_normal((Np, nd))
+    r_.standard_normal((nq, nd))
+    E = r_.standard_normal((Np, nd))
+    U = np.linalg.cholesky(s * Cv + 1e-8 * np.eye(Np)).T
+    np.testing.assert_allclose(dr["Dn"], np.sqrt(g2) * (U.T @ W1 + np.sqrt(ratio) * E), rtol=1e-10, atol=1e-12)
+    for alpha in (1.0, ratio):
+        e = cv.alpha_stage(A, fill, Bv, Kq, s, g2, alpha, 0, dr["Dn"], dr["Qt"], d_obs, q_true, log=lambda *a: None)
+        r = ref[alpha]
+        assert abs(e["qvar"] - r["qvar"]) < 1e-12
+        np.testing.assert_allclose(e["per_draw"]["cov95"], r["cov_d"], atol=1e-12)
+        assert e["real_truth"]["rel_err"] == pytest.approx(r["real_rel"], rel=1e-9)
+        # direct: Gamma_post = s Kq - s^2 Bv^T (alpha I + s Cv)^-1 Bv, the Schur complement of the selected law
+        Gp = s * Kq - s * s * Bv.T @ np.linalg.inv(alpha * np.eye(Np) + s * Cv) @ Bv
+        assert e["qvar"] == pytest.approx(np.trace(Gp) / (s * np.trace(Kq)), rel=1e-11)
+        # same as the p+v machinery with the pressure rows given no information (noise variance -> infinity)
+        big = np.r_[1e14 * np.ones(Np), alpha * np.ones(Np)]
+        Cf = np.zeros((N, N))
+        Cf[Np:, Np:] = Cv
+        Bf = np.zeros((N, nq))
+        Bf[Np:] = Bv
+        Gf = s * Kq - s * s * Bf.T @ np.linalg.solve(np.diag(big) + s * Cf, Bf)
+        assert np.trace(Gf) / (s * np.trace(Kq)) == pytest.approx(e["qvar"], rel=1e-9)

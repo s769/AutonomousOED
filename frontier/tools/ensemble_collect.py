@@ -21,6 +21,21 @@ Reads the catalogue <root>/noise_ensemble/designs.json (ensemble_specs.py), the 
   ensemble_paired_m_rel_err.csv the same for m_rel_err
   README.md                     what was run (sample size, seeds, designs, coverage) and what was not
 
+Velocity-only designs (<root>/noise_ensemble_a<alpha>/velonly: catalogue designs.json, runs, param_errors*.json;
+ensemble_specs.py): rows with eval_tag vel_only_nt<T> (design <branch>_nt<T>, branch gV_doptimal / gV_aqoi /
+gV_qoi / geo, velocity at the design's k sensors and no pressure channel, under the alpha the design was selected
+at, sel_alpha).  Their paired rows (eval_tag = that of the velocity-only design, minus_eval_tag = that of the
+design subtracted; same draw index, same k in sensors):
+  velonly_minus_VP          gV_<obj>_nt<T> minus the fp64 greedy p+v design <obj>_eul_nt<T>_VP of the same alpha,
+                            evaluated in eul_nt<T>_VP at this alpha
+  velonly_minus_VP_fp32     the same against the stored (fp32-selected) p+v design
+  velonly_minus_P           gV_<obj>_nt<T> minus the fp64 greedy pressure-only design <obj>_eul_nt<T> (eul_nt<T>)
+  velonly_minus_P_fp32      the same against the stored pressure-only design
+  velonly_minus_geo         gV_<obj>_nt<T> minus the geographic velocity-only order geo_nt<T>
+(the draws share their seed: draw i is one generator stream giving the pressure noise and then the velocity
+noise, so a velocity-only and a p+v design share the velocity noise of draw i; against a pressure-only design the
+two noise vectors of draw i are independent).
+
 Every table has an alpha column; pressure-only rows are the same in both alpha tables (computed once).
 Designs that are aliases (same sensor order as an evaluated design, designs.json) get that design's values.
 """
@@ -111,6 +126,68 @@ def fmt(v):
     return f"{v:.10g}" if isinstance(v, (float, np.floating)) else v
 
 
+def velonly_catalogue(root, alpha):
+    """<root>/noise_ensemble_a<alpha>/velonly/designs.json (ensemble_specs.py), or an empty catalogue."""
+    f = f"{root}/noise_ensemble_a{alpha}/velonly/designs.json"
+    return json.load(open(f)) if os.path.exists(f) else {"designs": [], "skipped": []}
+
+
+def _pick(cands, prefer):
+    """The candidate whose name comes first in `prefer`, else the first by name ('' if none)."""
+    names = {c["name"] for c in cands}
+    for p in prefer:
+        if p in names:
+            return p
+    return sorted(names)[0] if names else ""
+
+
+def velonly_pairs(cat, vo_cat, alpha):
+    """(kind, design, eval tag, minus design, minus eval tag) of the velocity-only paired differences."""
+    al = float(alpha)
+    out = []
+    geo = {it["sel_tag"]: it["name"] for it in vo_cat["designs"] if it["objective"] == "geo"}
+    for it in vo_cat["designs"]:
+        obj, tag = it["objective"], it["sel_tag"]
+        if not it["name"].startswith("gV_"):
+            continue
+        nt = int(tag.rsplit("_nt", 1)[1])
+        vp_tag, p_tag = f"eul_nt{nt}_VP", f"eul_nt{nt}"
+
+        def cands(sel_tag, prec, vp):
+            return [c for c in cat["designs"] if c.get("objective") == obj and c.get("sel_tag") == sel_tag
+                    and c.get("precision") == prec and (not vp or (c.get("sel_alpha") is not None
+                                                                     and abs(float(c["sel_alpha"]) - al) <= 1e-9 * al))]
+
+        sfx = "" if al == 1.0 else f"_vnr{alpha}"
+        b = _pick(cands(vp_tag, "fp64", True), [f"f64_{obj}_{vp_tag}{sfx}"])
+        if b:
+            out.append(("velonly_minus_VP", it["name"], tag, b, vp_tag))
+        b = _pick(cands(vp_tag, "fp32-selected", True),
+                  [f"{obj}_{vp_tag}" if al == 1.0 else f"a0154_{obj}_{vp_tag}", f"{obj}_{vp_tag}{sfx}"])
+        if b:
+            out.append(("velonly_minus_VP_fp32", it["name"], tag, b, vp_tag))
+        b = _pick(cands(p_tag, "fp64", False), [f"f64_{obj}_{p_tag}", f"f64pm_{obj}_{p_tag}"])
+        if b:
+            out.append(("velonly_minus_P", it["name"], tag, b, p_tag))
+        b = _pick(cands(p_tag, "fp32-selected", False), [f"{obj}_{p_tag}"])
+        if b:
+            out.append(("velonly_minus_P_fp32", it["name"], tag, b, p_tag))
+        if tag in geo:
+            out.append(("velonly_minus_geo", it["name"], tag, geo[tag], tag))
+    return out
+
+
+def diff2(data, a, ta, b, tb, k, m):
+    """Paired-by-draw difference of design a (evaluation tag ta) minus design b (tag tb) at k sensors."""
+    va, vb = data.get((ta, a), {}).get((k, m)), data.get((tb, b), {}).get((k, m))
+    if not va or not vb:
+        return None
+    dc = [c for c in columns(va) if c in vb]
+    x = np.array([va[c] - vb[c] for c in dc])
+    ex = [va[c] - vb[c] if (c in va and c in vb) else "" for c in ("clean", "orig")]
+    return stats(x) + [sign_frac(x)] + stats(x[:N50]) + [sign_frac(x[:N50])] + ex
+
+
 def collect(root, alpha, cat, out_dir):
     E = f"{root}/noise_ensemble"
     srcs = {"pressure_only": f"{E}/pressure_only", "alpha": f"{root}/noise_ensemble_a{alpha}"}
@@ -123,7 +200,19 @@ def collect(root, alpha, cat, out_dir):
             m = r["meta"]
             data[(m["eval_tag"], m["design"])] = values(r, perr)
             info[(m["eval_tag"], m["design"])] = r
+    vo_cat = velonly_catalogue(root, alpha)
+    vo_d = f"{root}/noise_ensemble_a{alpha}/velonly"
+    if os.path.isdir(vo_d):
+        rows, perr = read_rows(vo_d), read_perr(vo_d)
+        nrows["velonly"] = (len(rows), sum(1 for r in rows.values() for rec in r["records"]
+                                           if f"{r['setup']}/ens/{r['name']}/{rec['k_channels']}" in perr))
+        for r in rows.values():
+            m = r["meta"]
+            data[(m["eval_tag"], m["design"])] = values(r, perr)
+            info[(m["eval_tag"], m["design"])] = r
     items = {it["name"]: it for it in cat["designs"]}
+    vo_items = {it["name"]: it for it in vo_cat["designs"]}
+    items.update(vo_items)
     items["all600"] = {"name": "all600", "precision": "", "objective": "all600", "sel_tag": None, "sel_alpha": None,
                        "alias_of": None, "stored": None}
     # aliases: the values of the evaluated design
@@ -155,10 +244,13 @@ def collect(root, alpha, cat, out_dir):
         return stats(x) + [sign_frac(x)] + stats(x[:N50]) + [sign_frac(x[:N50])] + ex
 
     pair_header = (["alpha", "eval_tag", "kind", "design", "minus", "precision", "k", "metric"] + STAT_COLS
-                   + ["frac_sign_of_mean"] + [c + "_50" for c in STAT_COLS] + ["frac_sign_of_mean_50", "clean", "orig"])
+                   + ["frac_sign_of_mean"] + [c + "_50" for c in STAT_COLS] + ["frac_sign_of_mean_50", "clean", "orig",
+                                                                                  "minus_eval_tag"])
     pair_rows = {m: [] for m in METRICS + SEP_METRICS}
     pairs = []
     for dn, it in items.items():
+        if dn in vo_items:
+            continue
         if dn not in ("adhoc175", "all600"):
             pairs.append(("minus_adhoc175", dn, "adhoc175", [175]))
         if it.get("precision") == "fp64" and it.get("stored") in items:
@@ -175,7 +267,15 @@ def collect(root, alpha, cat, out_dir):
                 for m in METRICS + SEP_METRICS:
                     r = diff(a, b, tag, k, m)
                     if r is not None:
-                        pair_rows[m].append([alpha, tag, kind, a, b, items[a].get("precision", ""), k, m] + r)
+                        pair_rows[m].append([alpha, tag, kind, a, b, items[a].get("precision", ""), k, m] + r + [tag])
+    vo_pairs = velonly_pairs(cat, vo_cat, alpha)
+    for kind, a, ta, b, tb in vo_pairs:
+        ka = {k for (k, _m) in data.get((ta, a), {})}
+        for k in sorted(ka):
+            for m in METRICS + SEP_METRICS:
+                r = diff2(data, a, ta, b, tb, k, m)
+                if r is not None:
+                    pair_rows[m].append([alpha, ta, kind, a, b, items[a].get("precision", ""), k, m] + r + [tb])
     os.makedirs(out_dir, exist_ok=True)
 
     def write(path, hdr, rows):
@@ -191,7 +291,7 @@ def collect(root, alpha, cat, out_dir):
     write(f"{out_dir}/ensemble_paired.csv", pair_header, sum((pair_rows[m] for m in METRICS), []))
     write(f"{out_dir}/ensemble_paired_m_rel_err.csv", pair_header, pair_rows["m_rel_err"])
     return dict(data=data, info=info, nrows=nrows, tags=tags, nstat=sum(len(v) for v in stat_rows.values()),
-                npair=sum(len(v) for v in pair_rows.values()))
+                npair=sum(len(v) for v in pair_rows.values()), vo_cat=vo_cat, vo_pairs=vo_pairs)
 
 
 def expected(root, alpha):
@@ -234,8 +334,35 @@ def readme(root, alpha, cat, res, out_dir, draws):
               "* precision: fp32-selected = the stored designs (select_sensors.py in fp32, or select_velocity.py with "
               "fp32 storage); fp64 = the re-selections in fp64 (f64_ Frontier round 1, f64pm_ Perlmutter check 3, "
               "manifest entries).",
-              "",
-              "## Coverage", "", "| evaluation setup | designs in spec | evaluated | with m_int at every k |",
+              ""]
+    vo = res.get("vo_cat", {}).get("designs", [])
+    lines += ["## Velocity-only designs", ""]
+    if vo:
+        lines += ["* Evaluation tags vel_only_nt256 / vel_only_nt420 (kept apart from the 8 setups): the designs of "
+                  f"{root}/vel_only_a{alpha}/designs (frontier/19_vel_only.sbatch; greedy on the 600 velocity channels "
+                  "alone, fp64 block greedy, selected at this alpha), velocity at the first k design sensors and **no "
+                  "pressure channel**, k = 25, 50, 100, 175, inverted with this alpha only (the weight the design was "
+                  "selected with; there is no cross-alpha evaluation of these designs), each in its own window only. "
+                  "Eulerian setup names: without pressure channels the result does not depend on the pressure type. "
+                  "Same draws as every other design (the velocity part of draw i), plus clean and orig (orig = the "
+                  "noisy velocity file of this alpha, the data the designs were selected and evaluated with in "
+                  f"vel_only_a{alpha}). Runs and parameter errors: {root}/noise_ensemble_a{alpha}/velonly/.",
+                  "* Designs: " + ", ".join(f"{it['name']} ({it.get('rule', '')})" for it in vo) + ".",
+                  "* Paired rows (ensemble_paired*.csv, kind velonly_*; column minus_eval_tag = evaluation setup of the "
+                  "subtracted design; same draw index, same k in sensors, so a velocity-only design at k has k "
+                  "channels and a p+v design 2k): velonly_minus_VP (fp64 p+v greedy, same objective, window, alpha, "
+                  "Eulerian), velonly_minus_VP_fp32 (the stored fp32-selected p+v design), velonly_minus_P (fp64 "
+                  "pressure-only greedy, same objective and window, Eulerian), velonly_minus_P_fp32 (stored), "
+                  "velonly_minus_geo (the geographic velocity-only order). A velocity-only and a p+v design share the "
+                  "velocity noise of a draw; against a pressure-only design the noise vectors of a draw are "
+                  "independent (one generator stream: pressure noise, then velocity noise), the pairing then only "
+                  "fixes the order.",
+                  "", "| kind | design | minus | minus evaluated in |", "|---|---|---|---|"]
+        lines += [f"| {k} | {a} | {b} | {tb} |" for k, a, _ta, b, tb in res.get("vo_pairs", [])]
+        lines += [""]
+    else:
+        lines += [f"* none ({root}/noise_ensemble_a{alpha}/velonly/designs.json not found)", ""]
+    lines += ["## Coverage", "", "| evaluation setup | designs in spec | evaluated | with m_int at every k |",
               "|---|---|---|---|"]
     missing = []
     for tag, ds in sorted(exp.items()):
@@ -257,7 +384,8 @@ def readme(root, alpha, cat, res, out_dir, draws):
         lines.append(f"* Not (yet) evaluated: {len(missing)} spec entries" + (": " + ", ".join(missing[:40]) if missing else "")
                      + (" ..." if len(missing) > 40 else ""))
     lines += ["* Designs outside the 8 setups (e.g. the *_V10 / *_V20 fixed-velocity-station designs) are not in the "
-              "ensemble.",
+              "ensemble, except the velocity-only designs above (vel_only_nt<T>; their random orders rand0..2 are "
+              "not included).",
               "* The mixed study's A_full600 base (block greedy to 1200 channels) is not used as the all-600 baseline; "
               "the all-600 baseline is the window-sweep form (all 600 pressure channels; with velocity eliminated).",
               ]
@@ -269,7 +397,9 @@ def readme(root, alpha, cat, res, out_dir, draws):
         lines.append(f"* {len(dup)} catalogue entries (e.g. manifest entries) name a file already catalogued under "
                      "another name; listed once (designs.json, 'skipped').")
     lines += ["", "## Files", "", "ensemble_stats.csv, ensemble_stats_m_rel_err.csv, ensemble_paired.csv, "
-              "ensemble_paired_m_rel_err.csv (see the docstring of frontier/tools/ensemble_collect.py).", ""]
+              "ensemble_paired_m_rel_err.csv (see the docstring of frontier/tools/ensemble_collect.py; paired tables: "
+              "minus_eval_tag = evaluation setup of the subtracted design, equal to eval_tag except for the "
+              "velonly_* kinds).", ""]
     with open(f"{out_dir}/README.md.tmp", "w") as f:
         f.write("\n".join(lines))
     os.replace(f"{out_dir}/README.md.tmp", f"{out_dir}/README.md")

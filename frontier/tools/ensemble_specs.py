@@ -27,6 +27,17 @@ Output:
   <root>/noise_ensemble/pressure_only/specs/ens_<tag>.json, ens_all600.json     (4 pressure-only setups, any alpha)
   <root>/noise_ensemble_a<alpha>/specs/ens_<tag>_VP.json, ens_all600_VP.json    (4 _VP setups, per alpha)
 Design names in the specs: ne_<design>__<evaluation tag>; all-600 baselines ne_all600__<tag>.
+
+Velocity-only designs (round 2, results/vel_only_a<alpha>/designs/<branch>_eul_nt<T>.txt, frontier/19_vel_only.sbatch;
+branches gV_doptimal, gV_aqoi, gV_qoi = greedy on the 600 velocity channels alone, and geo = the geographic order):
+kept apart from the 8 setups.  Each is evaluated only under the alpha it was selected at and in its own window, as
+a velocity-only channel sequence (channel 600 + j = velocity at site j, no pressure channel; Eulerian setup
+eul_nt<T>, which without pressure channels does not depend on the pressure type), at the same k and with the same
+noise draws.  Evaluation tag vel_only_nt<T>, design names <branch>_nt<T>:
+  <root>/noise_ensemble_a<alpha>/specs/ens_velonly_nt<T>.json     spec (eval_sets.py --spec)
+  <root>/noise_ensemble_a<alpha>/velonly/designs.json             catalogue of these designs (same fields as above)
+Their runs and parameter errors go to <root>/noise_ensemble_a<alpha>/velonly/ (08_noise_ensemble.sbatch WHAT=VO).
+--only velonly writes these files only (designs.json and the other specs untouched).
 """
 import argparse
 import glob
@@ -215,6 +226,67 @@ def all600_designs(tags):
     return out
 
 
+VO_BRANCHES = ("gV_doptimal", "gV_aqoi", "gV_qoi", "geo")
+VO_NTS = (256, 420)
+
+
+def velonly_tag(nt):
+    return f"vel_only_nt{nt}"
+
+
+def velonly_catalogue(root, alpha, nts=VO_NTS, branches=VO_BRANCHES):
+    """Velocity-only designs of one alpha: catalogue items (as Catalogue.items) and the skipped files."""
+    items, skipped = [], []
+    D = f"{root}/vel_only_a{alpha}/designs"
+    for nt in nts:
+        for br in branches:
+            f = f"{D}/{br}_eul_nt{nt}.txt"
+            if not os.path.exists(f):
+                skipped.append({"name": f"{br}_nt{nt}", "file": f, "why": "missing"})
+                continue
+            S = read_order(f)[:BUDGET]
+            if len(S) < BUDGET or len(set(S)) != BUDGET or min(S) < 0 or max(S) >= N:
+                skipped.append({"name": f"{br}_nt{nt}", "file": f, "why": "not 175 distinct ids in 0..599"})
+                continue
+            greedy = br.startswith("gV_")
+            items.append({"name": f"{br}_nt{nt}", "file": os.path.abspath(f),
+                          "source": f"results/vel_only_a{alpha}/designs", "precision": "fp64" if greedy else "",
+                          "objective": br[3:] if greedy else br, "sel_tag": velonly_tag(nt), "sel_alpha": float(alpha),
+                          "stored": None, "full_only": False, "alias_of": None, "velocity_only": True,
+                          "rule": f"greedy {br[3:]} on the 600 velocity channels" if greedy else
+                          "geographic farthest-point order of the 600 sites", "seq": S})
+    return items, skipped
+
+
+def velonly_spec_designs(items, nt, ks):
+    out = []
+    kk = sorted(k for k in ks if 0 < k <= BUDGET)
+    for it in items:
+        if it["sel_tag"] != velonly_tag(nt):
+            continue
+        tag = velonly_tag(nt)
+        out.append({"name": f"ne_{it['name']}__{tag}", "group": "ens", "setup": f"eul_nt{nt}",
+                    "seq": [N + int(j) for j in it["seq"]], "record": list(kk), "solve": list(kk),
+                    "meta": {"study": "noise_ensemble", "design": it["name"], "eval_tag": tag, "ks": kk,
+                             "channels_per_sensor": 1, "velocity_only": True, "sel_alpha": it["sel_alpha"]}})
+    return out
+
+
+def write_velonly(root, alpha, ks):
+    """ens_velonly_nt<T>.json and velonly/designs.json of one alpha; returns the number of designs."""
+    items, skipped = velonly_catalogue(root, alpha)
+    D = f"{root}/noise_ensemble_a{alpha}"
+    for nt in VO_NTS:
+        dump(f"{D}/specs/ens_velonly_nt{nt}.json", velonly_spec_designs(items, nt, ks))
+    rows = [{k: v for k, v in it.items() if k != "seq"} | {"n_sensors": len(it["seq"])} for it in items]
+    meta = {"ks": ks, "alpha": alpha, "tags": [velonly_tag(nt) for nt in VO_NTS], "skipped": skipped, "designs": rows}
+    os.makedirs(f"{D}/velonly", exist_ok=True)
+    with open(f"{D}/velonly/designs.json.tmp", "w") as f:
+        json.dump(meta, f, indent=1)
+    os.replace(f"{D}/velonly/designs.json.tmp", f"{D}/velonly/designs.json")
+    return len(items), skipped
+
+
 def dump(path, designs):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = path + ".tmp"
@@ -231,9 +303,18 @@ def main():
     ap.add_argument("--ks", default="25,50,100,175")
     ap.add_argument("--alphas", default=",".join(ALPHAS))
     ap.add_argument("--no-all600", action="store_true")
+    ap.add_argument("--only", choices=("all", "velonly"), default="all",
+                    help="velonly: only the velocity-only specs and catalogues (nothing else is written)")
     a = ap.parse_args()
     assert a.root, "--root or AOED_RESULTS"
     ks = [int(k) for k in a.ks.split(",")]
+    for al in a.alphas.split(","):
+        if os.path.isdir(f"{a.root}/vel_only_a{al}/designs"):
+            n, sk = write_velonly(a.root, al, ks)
+            print(f"velocity-only, alpha {al}: {n} designs -> {a.root}/noise_ensemble_a{al}/specs/ens_velonly_nt*.json"
+                  + "".join(f"\n  skipped {x['name']}: {x['why']} ({x['file']})" for x in sk))
+    if a.only == "velonly":
+        return
     manifest = a.manifest or f"{a.root}/fp64_reselect2/manifest.json"
     cat = build_catalogue(a.designs, aoed_paths.OUT, a.root, manifest)
     E = f"{a.root}/noise_ensemble"

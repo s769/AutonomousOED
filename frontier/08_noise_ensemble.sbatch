@@ -16,12 +16,23 @@
 #                                                      baselines, needs >= 4 nodes), ALPHAS="1 0.0154"
 #   sbatch -N 16 --export=ALL,STAGE=perr frontier/08_noise_ensemble.sbatch   m_int of every y file without one, in
 #                                                      chunks of at most MAXV right-hand sides (one tree pass each)
+#   bash   frontier/08_noise_ensemble.sbatch prepvo    (login node): only the velocity-only specs (ensemble_specs.py
+#                                                      --only velonly; nothing else is rewritten)
+#   sbatch -N 1 --export=ALL,WHAT=VO frontier/08_noise_ensemble.sbatch   the velocity-only designs (vel_only_a<alpha>/
+#                                                      designs: gV_doptimal, gV_aqoi, gV_qoi, geo; no pressure channel)
+#                                                      under the alpha they were selected at -> noise_ensemble_a<alpha>/velonly
+#   sbatch -N 1 --export=ALL,STAGE=perr,PERR_WHAT=VO frontier/08_noise_ensemble.sbatch   their m_int only
+#                                                      (PERR_WHAT: any of P VP VO, default all three)
+#   bash   frontier/08_noise_ensemble.sbatch checkvo   (login node): 'orig' / 'clean' columns of the velocity-only
+#                                                      designs against vel_only_a<alpha>/vel_only_results.csv
 #   bash   frontier/08_noise_ensemble.sbatch collect   (login node): csv tables + README.md per alpha
 #   sbatch -N 1 --export=ALL,STAGE=check frontier/08_noise_ensemble.sbatch   one draw (CHECK_DRAW) the two-column way
 #                                                      (--p-noisy/--v-noisy) for two designs per alpha, compared with
 #                                                      the ensemble column (run after eval; the perr comparison after perr)
 # Output: $AOED_RESULTS/noise_ensemble/{draws,designs.json,pressure_only/{specs,runs,param_errors_*.json}},
-#         $AOED_RESULTS/noise_ensemble_a<alpha>/{specs,runs,param_errors_*.json,*.csv,README.md}.
+#         $AOED_RESULTS/noise_ensemble_a<alpha>/{specs,runs,param_errors_*.json,*.csv,README.md},
+#         $AOED_RESULTS/noise_ensemble_a<alpha>/velonly/{designs.json,runs,param_errors_*.json} (velocity-only designs;
+#         specs in ../specs/ens_velonly_nt<T>.json).
 # The pressure-only setups do not depend on alpha: computed once (pressure_only), joined into both alpha tables.
 # Restartable: finished designs (results_g*.jsonl) and parameter errors are skipped; resubmit until the log says
 # "0 to do" for every eval_sets line and perr finds no chunk.
@@ -29,6 +40,7 @@ set -uo pipefail
 cd "${SLURM_SUBMIT_DIR:-$PWD}" && source frontier/env.sh
 STAGE=${1:-${STAGE:-eval}}
 WHAT=${WHAT:-"P VP"}
+PERR_WHAT=${PERR_WHAT:-"P VP VO"}
 ALPHAS=${ALPHAS:-"1 0.0154"}
 NDRAWS=${NDRAWS:-200}
 MAXV=${MAXV:-50000}   # right-hand sides per param_error pass: ~25 GB host per rank (measured 18 GB at 34k)
@@ -44,6 +56,17 @@ if [ "$STAGE" = prep ]; then
   $NOMPI frontier/tools/make_noise_draws.py --out "$E/draws" --n "$NDRAWS" || exit 1
   $NOMPI frontier/tools/ensemble_specs.py --root "$AOED_RESULTS" --alphas "$(echo $ALPHAS | tr ' ' ,)" || exit 1
   aoed_log "STAGE prep complete"; exit 0
+fi
+if [ "$STAGE" = prepvo ]; then
+  $NOMPI frontier/tools/ensemble_specs.py --root "$AOED_RESULTS" --alphas "$(echo $ALPHAS | tr ' ' ,)" --only velonly || exit 1
+  aoed_log "STAGE prepvo complete"; exit 0
+fi
+if [ "$STAGE" = checkvo ]; then
+  for a in $ALPHAS; do
+    $NOMPI frontier/tools/ensemble_check.py velonly --ens "$AOED_RESULTS/noise_ensemble_a$a/velonly" \
+      --vel-only "$AOED_RESULTS/vel_only_a$a"
+  done
+  aoed_log "STAGE checkvo finished"; exit 0
 fi
 
 ev() {  # ev ALPHA OUT GROUPSIZE NODES SPEC...
@@ -67,6 +90,12 @@ if [ "$STAGE" = eval ]; then
               ev "$a" "$A/runs" 8 "$NN" "$A"/specs/ens_eul_nt420_VP.json "$A"/specs/ens_lag_nt420_VP.json
             } >> "$A/eval_${SLURM_JOB_ID:-x}.log" 2>&1
           done;;
+      VO) # velocity-only designs, each under the alpha it was selected at (no pressure channel: Eulerian setup names)
+          for a in $ALPHAS; do
+            A=$AOED_RESULTS/noise_ensemble_a$a; mkdir -p "$A/velonly"
+            ev "$a" "$A/velonly/runs" 2 "$NN" "$A"/specs/ens_velonly_nt256.json "$A"/specs/ens_velonly_nt420.json \
+              >> "$A/velonly/eval_${SLURM_JOB_ID:-x}.log" 2>&1
+          done;;
       all600)
           [ "$NN" -ge 4 ] || { aoed_log "all600 needs >= 4 nodes (groups of 32)"; continue; }
           ev 1 "$PO/runs" 32 "$NN" "$PO"/specs/ens_all600.json >> "$PO/eval_${SLURM_JOB_ID:-x}.log" 2>&1
@@ -74,7 +103,7 @@ if [ "$STAGE" = eval ]; then
             A=$AOED_RESULTS/noise_ensemble_a$a
             ev "$a" "$A/runs" 32 "$NN" "$A"/specs/ens_all600_VP.json >> "$A/eval_${SLURM_JOB_ID:-x}.log" 2>&1
           done;;
-      *) echo "WHAT: P | VP | all600"; exit 1;;
+      *) echo "WHAT: P | VP | VO | all600"; exit 1;;
     esac
   done
   aoed_log "STAGE eval pass finished (resubmit until every eval_sets line reports '0 to do')"
@@ -82,8 +111,15 @@ fi
 
 if [ "$STAGE" = perr ]; then
   aoed_is_done param_error_check || { echo "run frontier/00b_param_error_check.sbatch first"; exit 1; }
-  dirs=("$PO")
-  for a in $ALPHAS; do dirs+=("$AOED_RESULTS/noise_ensemble_a$a"); done
+  dirs=()
+  for w in $PERR_WHAT; do
+    case $w in
+      P)  dirs+=("$PO");;
+      VP) for a in $ALPHAS; do dirs+=("$AOED_RESULTS/noise_ensemble_a$a"); done;;
+      VO) for a in $ALPHAS; do [ -d "$AOED_RESULTS/noise_ensemble_a$a/velonly/runs/y" ] && dirs+=("$AOED_RESULTS/noise_ensemble_a$a/velonly"); done;;
+      *) echo "PERR_WHAT: P | VP | VO"; exit 1;;
+    esac
+  done
   for D in "${dirs[@]}"; do
     L=$D/logs/perr; mkdir -p "$L"
     lists=$($NOMPI frontier/tools/perr_chunks.py --done "$D/param_errors*.json" --max-vectors "$MAXV" \
@@ -123,6 +159,8 @@ PY
   for a in $ALPHAS; do
     $NOMPI frontier/tools/ensemble_check.py orig --ens "$PO" --sweeps "$AOED_RESULTS/sweeps_a$a"
     $NOMPI frontier/tools/ensemble_check.py orig --ens "$AOED_RESULTS/noise_ensemble_a$a" --sweeps "$AOED_RESULTS/sweeps_a$a"
+    [ -d "$AOED_RESULTS/noise_ensemble_a$a/velonly/runs" ] && $NOMPI frontier/tools/ensemble_check.py velonly \
+      --ens "$AOED_RESULTS/noise_ensemble_a$a/velonly" --vel-only "$AOED_RESULTS/vel_only_a$a"
   done
 fi
 

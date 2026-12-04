@@ -323,3 +323,93 @@ def test_write_y_names_round_trip(tmp_path):
     # two columns: the json is as before (no rhs_names key)
     es.write_y(str(tmp_path), "eul_nt3", 3, "eul", dict(d, name="two"), {1: np.zeros((3, 2))}, {}, 1.0, ["noisy", "clean"])
     assert "rhs_names" not in json.load(open(tmp_path / "y" / "two.json"))
+
+
+def test_velonly_specs_and_collector(tmp_path):
+    """Velocity-only designs: specs (velocity channels only, own window, eval tag vel_only_nt<T>), the collector's
+    statistics and the paired-by-draw differences against the p+v and pressure-only designs (other evaluation
+    tags), sign fractions and first-50 subsets."""
+    import csv
+
+    import ensemble_collect as ec
+    import ensemble_specs as ens
+
+    root = tmp_path
+    rng = np.random.default_rng(6)
+    D = root / "vel_only_a0.0154" / "designs"
+    D.mkdir(parents=True)
+    seqs = {}
+    for br in ("gV_aqoi", "geo"):
+        seqs[br] = rng.choice(600, 175, replace=False)
+        np.savetxt(D / f"{br}_eul_nt256.txt", np.stack([seqs[br], np.arange(175)], 1), fmt="%d", header="x")
+    n, sk = ens.write_velonly(str(root), "0.0154", [25, 175])
+    assert n == 2 and {x["name"] for x in sk} >= {"gV_qoi_nt256", "gV_aqoi_nt420"}
+    sp = json.load(open(root / "noise_ensemble_a0.0154" / "specs" / "ens_velonly_nt256.json"))["designs"]
+    d = {x["name"]: x for x in sp}["ne_gV_aqoi_nt256__vel_only_nt256"]
+    assert d["setup"] == "eul_nt256" and d["seq"] == [600 + int(j) for j in seqs["gV_aqoi"]]
+    assert min(d["seq"]) >= 600 and d["record"] == d["solve"] == [25, 175]
+    assert d["meta"]["eval_tag"] == "vel_only_nt256" and d["meta"]["channels_per_sensor"] == 1
+    assert json.load(open(root / "noise_ensemble_a0.0154" / "specs" / "ens_velonly_nt420.json"))["designs"] == []
+    # results: velocity-only (own directory), p+v (alpha directory) and pressure-only designs
+    names = co.ensemble_rhs_names(60, orig=True)
+    cat = {"designs": [
+        {"name": n_, "precision": p_, "objective": "aqoi", "sel_tag": t_, "sel_alpha": a_, "alias_of": None,
+         "stored": None}
+        for n_, p_, t_, a_ in (("f64_aqoi_eul_nt256_VP_vnr0.0154", "fp64", "eul_nt256_VP", 0.0154),
+                               ("f64_aqoi_eul_nt256_VP", "fp64", "eul_nt256_VP", 1.0),
+                               ("a0154_aqoi_eul_nt256_VP", "fp32-selected", "eul_nt256_VP", 0.0154),
+                               ("f64_aqoi_eul_nt256", "fp64", "eul_nt256", None),
+                               ("aqoi_eul_nt256", "fp32-selected", "eul_nt256", None))]}
+    vals = {}
+
+    def write_rows(d_, rows_):
+        d_.mkdir(parents=True, exist_ok=True)
+        with open(d_ / "results_g0.jsonl", "w") as f:
+            for r in rows_:
+                f.write(json.dumps(r) + "\n")
+
+    def row(dn, tag, setup, cps, off):
+        v = vals.setdefault(dn, rng.random(len(names)) + off)
+        return {"name": f"ne_{dn}__{tag}", "setup": setup, "rhs_names": names,
+                "records": [{"k_channels": 175 * cps, **{f"qerr_{c}": float(v[i]) for i, c in enumerate(names)}}],
+                "meta": {"study": "noise_ensemble", "design": dn, "eval_tag": tag, "ks": [175],
+                         "channels_per_sensor": cps}}
+
+    A = root / "noise_ensemble_a0.0154"
+    write_rows(A / "velonly" / "runs", [row("gV_aqoi_nt256", "vel_only_nt256", "eul_nt256", 1, 0.0),
+                                        row("geo_nt256", "vel_only_nt256", "eul_nt256", 1, 0.0)])
+    write_rows(A / "runs", [row(n_, "eul_nt256_VP", "eul_nt256", 2, -1.0) for n_ in
+                            ("f64_aqoi_eul_nt256_VP_vnr0.0154", "f64_aqoi_eul_nt256_VP", "a0154_aqoi_eul_nt256_VP")])
+    write_rows(root / "noise_ensemble" / "pressure_only" / "runs",
+               [row(n_, "eul_nt256", "eul_nt256", 1, 0.25) for n_ in ("f64_aqoi_eul_nt256", "aqoi_eul_nt256")])
+    pe_ = {"eul_nt256/ens/ne_gV_aqoi_nt256__vel_only_nt256/175": {f"m_int_rel_err_{c}": 0.5 for c in names}}
+    json.dump({"errors": pe_}, open(A / "velonly" / "param_errors_x.json", "w"))
+    res = ec.collect(str(root), "0.0154", cat, str(A))
+    st = list(csv.DictReader(open(A / "ensemble_stats.csv")))
+    r = [x for x in st if x["eval_tag"] == "vel_only_nt256" and x["design"] == "gV_aqoi_nt256" and x["metric"] == "qerr"]
+    assert len(r) == 1 and r[0]["k"] == "175" and r[0]["sel_alpha"] == "0.0154" and r[0]["precision"] == "fp64"
+    assert abs(float(r[0]["orig"]) - vals["gV_aqoi_nt256"][61]) < 1e-9
+    assert any(x["design"] == "gV_aqoi_nt256" and x["metric"] == "m_int_rel_err" for x in st)
+    pr = list(csv.DictReader(open(A / "ensemble_paired.csv")))
+    vo = {(x["kind"], x["metric"]): x for x in pr if x["kind"].startswith("velonly")}
+    assert {k for k, m in vo} == {"velonly_minus_VP", "velonly_minus_VP_fp32", "velonly_minus_P",
+                                  "velonly_minus_P_fp32", "velonly_minus_geo"}
+    x = vo[("velonly_minus_VP", "qerr")]
+    assert x["minus"] == "f64_aqoi_eul_nt256_VP_vnr0.0154" and x["minus_eval_tag"] == "eul_nt256_VP"
+    assert x["eval_tag"] == "vel_only_nt256" and x["k"] == "175"
+    dd = vals["gV_aqoi_nt256"][:60] - vals["f64_aqoi_eul_nt256_VP_vnr0.0154"][:60]
+    assert abs(float(x["mean"]) - dd.mean()) < 1e-9 and abs(float(x["std"]) - dd.std(ddof=1)) < 1e-9
+    assert abs(float(x["p05"]) - np.percentile(dd, 5)) < 1e-9 and abs(float(x["mean_50"]) - dd[:50].mean()) < 1e-9
+    assert float(x["frac_sign_of_mean"]) == pytest.approx(np.mean(np.sign(dd) == np.sign(dd.mean())))
+    assert float(x["frac_sign_of_mean"]) == 1.0   # offsets: velocity-only above p+v in every draw
+    assert vo[("velonly_minus_VP_fp32", "qerr")]["minus"] == "a0154_aqoi_eul_nt256_VP"
+    assert vo[("velonly_minus_P", "qerr")]["minus"] == "f64_aqoi_eul_nt256"
+    assert vo[("velonly_minus_P", "qerr")]["minus_eval_tag"] == "eul_nt256"
+    assert vo[("velonly_minus_P_fp32", "qerr")]["minus"] == "aqoi_eul_nt256"
+    assert vo[("velonly_minus_geo", "qerr")]["minus"] == "geo_nt256"
+    # the generic kinds are not formed for velocity-only designs; other rows carry minus_eval_tag = eval_tag
+    assert not any(x["design"] == "gV_aqoi_nt256" and not x["kind"].startswith("velonly") for x in pr)
+    assert all(x["minus_eval_tag"] == x["eval_tag"] for x in pr if not x["kind"].startswith("velonly"))
+    ec.readme(str(root), "0.0154", cat, res, str(A), None)
+    txt = open(A / "README.md").read()
+    assert "## Velocity-only designs" in txt and "| velonly_minus_VP | gV_aqoi_nt256 | f64_aqoi_eul_nt256_VP_vnr0.0154 |" in txt
